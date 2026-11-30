@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+env/
+.env
+.streamlit/secrets.toml
+
+# Build artifacts
+build/
+dist/
+*.spec
+*.exe
+
+# Large docs / manual assets
+docs/
+manual_assets/
+manual.html
+*.pdf
+
+# Logs
+*.log
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

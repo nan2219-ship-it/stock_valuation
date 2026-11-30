@@ -1,0 +1,4584 @@
+"""한국 주식 재무정보 + 밸류에이션 대시보드.
+
+실행:
+    streamlit run main.py
+
+데이터: FinanceDataReader(주가/종목), Naver Finance(투자지표/컨센서스),
+        Yahoo Finance(상세 재무제표)
+"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+import streamlit as st
+
+import data_sources as ds
+import valuation as val
+
+st.set_page_config(page_title="Stock Valuation", page_icon="📈", layout="wide")
+
+CURRENT_YEAR = pd.Timestamp.today().year
+
+
+# ---------------------------------------------------------------------------
+# Formatting helpers
+# ---------------------------------------------------------------------------
+def _currency() -> str:
+    return st.session_state.get("_currency", "KRW")
+
+
+def _set_currency(currency: str | None) -> None:
+    st.session_state["_currency"] = (
+        "USD" if str(currency or "").upper() == "USD" else "KRW"
+    )
+
+
+def _usd() -> bool:
+    return _currency() == "USD"
+
+
+def unit_label() -> str:
+    return "백만 달러" if _usd() else "억원"
+
+
+def unit_scale() -> float:
+    return 1e6 if _usd() else 1e8
+
+
+def fmt_eok(value: float, digits: int = 0) -> str:
+    if value is None or pd.isna(value):
+        return "-"
+    if _usd():
+        if abs(value) >= 1e12:
+            return f"${value / 1e12:,.2f}T"
+        if abs(value) >= 1e9:
+            return f"${value / 1e9:,.2f}B"
+        return f"${value / 1e6:,.1f}M"
+    return f"{value / 1e8:,.{digits}f}억원"
+
+
+def fmt_won(value: float) -> str:
+    if value is None or pd.isna(value):
+        return "-"
+    if _usd():
+        return f"${value:,.2f}"
+    return f"{value:,.0f}원"
+
+
+def fmt_price(value: float) -> str:
+    return fmt_won(value)
+
+
+def price_number_format() -> str:
+    return "{:,.2f}" if _usd() else "{:,.0f}"
+
+
+def fmt_market_cap(value: float) -> str:
+    if value is None or pd.isna(value):
+        return "-"
+    if _usd():
+        if abs(value) >= 1e12:
+            return f"${value / 1e12:,.2f}T"
+        if abs(value) >= 1e9:
+            return f"${value / 1e9:,.1f}B"
+        return f"${value / 1e6:,.1f}M"
+    if abs(value) >= 1e12:
+        return f"{value / 1e12:,.1f}조원"
+    return f"{value / 1e8:,.0f}억원"
+
+
+def fmt_pct(value: float, digits: int = 1, signed: bool = False) -> str:
+    if value is None or pd.isna(value):
+        return "-"
+    sign = "+" if signed else ""
+    return f"{value * 100:{sign}.{digits}f}%"
+
+
+def fmt_multiple(value: float, digits: int = 1) -> str:
+    if value is None or pd.isna(value):
+        return "-"
+    return f"{value:,.{digits}f}배"
+
+
+def render_scenario_chart(
+    names: list[str],
+    prices: list[float],
+    current_price: float,
+    key: str,
+) -> None:
+    if not names or not prices:
+        return
+    colors = {"Bear": "#ef4444", "Base": "#3b82f6", "Bull": "#10b981"}
+    figure = go.Figure(
+        go.Bar(
+            x=prices,
+            y=names,
+            orientation="h",
+            marker_color=[colors.get(name, "#6b7280") for name in names],
+            text=[fmt_price(price) for price in prices],
+            textposition="outside",
+        )
+    )
+    figure.add_vline(
+        x=current_price,
+        line_dash="dash",
+        line_color="#111827",
+        annotation_text="현재가",
+        annotation_position="top",
+    )
+    figure.update_layout(
+        height=320,
+        margin=dict(l=10, r=30, t=30, b=10),
+        xaxis_title=f"적정주가 ({'달러' if _usd() else '원'})",
+        yaxis=dict(categoryorder="array", categoryarray=list(reversed(names))),
+        showlegend=False,
+    )
+    st.plotly_chart(figure, width="stretch", key=key)
+
+
+SECTOR_EBITDA_BANDS = [
+    (("semiconductor",), 0.30, "반도체"),
+    (("technology hardware", "computer hardware", "storage"), 0.22, "IT 하드웨어"),
+    (("software", "internet", "information technology services"), 0.18, "소프트웨어·인터넷"),
+    (("auto manufacturers", "auto parts"), 0.22, "자동차"),
+    (("chemical",), 0.30, "화학·소재"),
+    (("steel", "metals"), 0.30, "철강·금속"),
+    (("oil & gas", "refining"), 0.35, "에너지·정유"),
+    (("marine shipping", "shipping", "airlines"), 0.35, "해운·운송"),
+    (("utilities",), 0.10, "유틸리티"),
+    (("telecom",), 0.10, "통신"),
+    (("packaged foods", "beverages", "household"), 0.10, "필수소비재"),
+    (("drug manufacturers", "biotechnology", "medical"), 0.22, "제약·바이오"),
+    (("retail", "discount stores"), 0.15, "유통"),
+]
+
+
+def ebitda_cycle_default(bundle: ds.StockBundle) -> tuple[float, str]:
+    """Return a heuristic +/- EBITDA cycle band and its label."""
+    industry = str(getattr(bundle.profile, "industry", "") or "").lower()
+    for keywords, band, label in SECTOR_EBITDA_BANDS:
+        if any(keyword in industry for keyword in keywords):
+            return band, f"{label} · ±{band * 100:.0f}%"
+    market = str(bundle.profile.market).upper()
+    if market == "KOSDAQ":
+        return 0.20, "KOSDAQ 시장 기본 (업종 정보 없음) · ±20%"
+    if market == "KOSPI":
+        return 0.15, "KOSPI 시장 기본 (업종 정보 없음) · ±15%"
+    if industry:
+        return 0.15, f"{bundle.profile.industry} · 기본 ±15%"
+    return 0.15, "업종 정보 없음 · 기본 ±15%"
+
+
+def ebitda_volatility(bundle: ds.StockBundle) -> tuple[float, list[float]]:
+    """Return sample stdev of recent YoY EBITDA changes and the changes."""
+    annual = bundle.annual
+    if annual is None or annual.empty or "EBITDA" not in annual.columns:
+        return float("nan"), []
+    series = pd.to_numeric(annual["EBITDA"], errors="coerce").dropna().sort_index()
+    series = series[series > 0].tail(6)
+    changes = series.pct_change().dropna()
+    if len(changes) < 2:
+        return float("nan"), changes.tolist()
+    return float(np.std(changes, ddof=1)), changes.tolist()
+
+
+def _clip(value: float, low: float, high: float, fallback: float) -> float:
+    if value is None or pd.isna(value):
+        return fallback
+    return float(min(max(value, low), high))
+
+
+# ---------------------------------------------------------------------------
+# Cached data loaders
+# ---------------------------------------------------------------------------
+@st.cache_data(ttl=3600, show_spinner=False)
+def load_listing(region: str = "KR") -> pd.DataFrame:
+    if str(region).upper() == "US":
+        return ds.get_us_listing()
+    return ds.get_krx_listing()
+
+
+@st.cache_data(ttl=3600, show_spinner="재무 데이터를 불러오는 중입니다...")
+def load_bundle(
+    code: str,
+    name: str,
+    market: str,
+    price: float,
+    market_cap: float,
+    shares: float,
+    peers: tuple[str, ...] = (),
+    industry: str = "",
+) -> ds.StockBundle:
+    return ds.build_bundle(
+        code,
+        name,
+        market,
+        price,
+        market_cap,
+        shares,
+        peers=peers,
+        industry=industry,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Data extraction helpers
+# ---------------------------------------------------------------------------
+def _latest(df: pd.DataFrame | None, column: str) -> float:
+    if df is None or df.empty or column not in df.columns:
+        return float("nan")
+    series = pd.to_numeric(df[column], errors="coerce").dropna()
+    if series.empty:
+        return float("nan")
+    return float(series.sort_index().iloc[-1])
+
+
+def _latest_any(frames: list[pd.DataFrame], column: str) -> float:
+    for frame in frames:
+        value = _latest(frame, column)
+        if not pd.isna(value):
+            return value
+    return float("nan")
+
+
+def _series(df: pd.DataFrame | None, column: str) -> pd.Series:
+    if df is None or df.empty or column not in df.columns:
+        return pd.Series(dtype=float)
+    return pd.to_numeric(df[column], errors="coerce")
+
+
+def _naver_actual(bundle: ds.StockBundle, item: str) -> float:
+    df = bundle.naver_annual
+    if df is None or df.empty or item not in df.index:
+        return float("nan")
+    columns = [c for c in df.columns if c not in bundle.naver_consensus]
+    if not columns:
+        return float("nan")
+    series = pd.to_numeric(df.loc[item, columns], errors="coerce").dropna()
+    return float(series.iloc[-1]) if not series.empty else float("nan")
+
+
+def _naver_consensus_value(bundle: ds.StockBundle, item: str, year: int) -> float:
+    """Return a consensus value for a fiscal year (Naver units: 억원)."""
+    df = bundle.naver_annual
+    if df is None or df.empty or item not in df.index:
+        return float("nan")
+    for column in df.columns:
+        if column not in bundle.naver_consensus:
+            continue
+        try:
+            column_year = int(str(column).split(".")[0])
+        except (TypeError, ValueError):
+            continue
+        if column_year == year:
+            value = df.loc[item, column]
+            return float(value) if pd.notna(value) else float("nan")
+    return float("nan")
+
+
+def compute_defaults(bundle: ds.StockBundle) -> dict[str, float]:
+    """Derive sensible valuation defaults from the latest statements."""
+    annual, quarterly = bundle.annual, bundle.quarterly
+    profile, metrics = bundle.profile, bundle.metrics
+
+    shares = profile.shares
+    if pd.isna(shares) or shares <= 0:
+        shares = _latest(annual, "DilutedAverageShares")
+    if (pd.isna(shares) or shares <= 0) and pd.notna(profile.market_cap) and pd.notna(profile.price) and profile.price > 0:
+        shares = profile.market_cap / profile.price
+
+    revenue = _latest(annual, "TotalRevenue")
+    if pd.isna(revenue):
+        revenue = _naver_actual(bundle, "매출액") * 1e8
+
+    ebit = _latest(annual, "OperatingIncome")
+    if pd.isna(ebit):
+        ebit = _naver_actual(bundle, "영업이익") * 1e8
+
+    net_income = _latest(annual, "NetIncome")
+    if pd.isna(net_income):
+        net_income = _naver_actual(bundle, "당기순이익") * 1e8
+
+    depreciation = _latest(annual, "ReconciledDepreciation")
+    if pd.isna(depreciation):
+        depreciation = 0.0
+
+    capex = _latest(annual, "CapitalExpenditure")
+    capex = abs(capex) if pd.notna(capex) else 0.0
+
+    ebitda = _latest(annual, "EBITDA")
+    if pd.isna(ebitda):
+        ebitda = ebit + depreciation
+
+    equity = _latest_any([quarterly, annual], "StockholdersEquity")
+    if pd.isna(equity):
+        bps = metrics.get("bps", float("nan"))
+        if pd.notna(bps) and pd.notna(shares):
+            equity = bps * shares
+
+    debt = _latest_any([quarterly, annual], "TotalDebt")
+    if pd.isna(debt):
+        debt_ratio = _naver_actual(bundle, "부채비율")
+        if pd.notna(debt_ratio) and pd.notna(equity):
+            debt = equity * debt_ratio / 100
+
+    cash = _latest_any([quarterly, annual], "CashCashEquivalentsAndShortTermInvestments")
+    if pd.isna(cash):
+        cash = _latest_any([quarterly, annual], "CashAndCashEquivalents")
+    if pd.isna(cash):
+        cash = 0.0
+
+    net_debt = (debt if pd.notna(debt) else 0.0) - cash
+
+    # --- margins ---------------------------------------------------------
+    ebit_margin = ebit / revenue if pd.notna(revenue) and revenue > 0 and pd.notna(ebit) else 0.10
+    normalized_margins: list[float] = []
+    if annual is not None and not annual.empty:
+        for _, row in annual.tail(3).iterrows():
+            past_revenue = row.get("TotalRevenue")
+            past_ebit = row.get("OperatingIncome")
+            if (
+                pd.notna(past_revenue)
+                and past_revenue > 0
+                and pd.notna(past_ebit)
+            ):
+                normalized_margins.append(past_ebit / past_revenue)
+    normalized_margin = (
+        float(np.mean(normalized_margins))
+        if normalized_margins
+        else ebit_margin
+    )
+    normalized_margin = float(np.clip(normalized_margin, -1.0, 1.0))
+    da_pct = depreciation / revenue if pd.notna(revenue) and revenue > 0 else 0.0
+    capex_pct = capex / revenue if pd.notna(revenue) and revenue > 0 else 0.0
+
+    nwc_ratios: list[float] = []
+    for _, row in annual.tail(3).iterrows():
+        row_revenue = row.get("TotalRevenue")
+        current_assets = row.get("CurrentAssets")
+        current_liabilities = row.get("CurrentLiabilities")
+        if (
+            pd.notna(row_revenue)
+            and row_revenue > 0
+            and pd.notna(current_assets)
+            and pd.notna(current_liabilities)
+        ):
+            nwc_ratios.append((current_assets - current_liabilities) / row_revenue)
+    nwc_pct = float(np.mean(nwc_ratios)) if nwc_ratios else 0.0
+    nwc_pct = _clip(nwc_pct, -0.5, 0.5, 0.0)
+
+    # --- growth ----------------------------------------------------------
+    revenue_series = _series(annual, "TotalRevenue").dropna().sort_index()
+    if len(revenue_series) >= 2:
+        first, last = revenue_series.iloc[0], revenue_series.iloc[-1]
+        span_years = (revenue_series.index[-1] - revenue_series.index[0]).days / 365.25
+        if first > 0 and span_years > 0:
+            growth = (last / first) ** (1 / span_years) - 1
+        else:
+            growth = 0.03
+    else:
+        growth = 0.03
+    growth = _clip(growth, -0.10, 0.30, 0.03)
+
+    # --- current-year consensus ------------------------------------------
+    us_consensus = getattr(bundle, "consensus", {}) or {}
+    forecast_year = (
+        int(pd.Timestamp(annual.index[-1]).year) + 1
+        if annual is not None and not annual.empty
+        else CURRENT_YEAR
+    )
+    if us_consensus:
+        try:
+            forecast_year = int(us_consensus.get("year") or forecast_year)
+        except (TypeError, ValueError):
+            pass
+        consensus_revenue = float(us_consensus.get("revenue", float("nan")))
+        consensus_ebit = float(us_consensus.get("ebit", float("nan")))
+        consensus_growth = float(us_consensus.get("growth", float("nan")))
+        consensus_margin = float(us_consensus.get("margin", float("nan")))
+        consensus_source = str(us_consensus.get("source", "Yahoo"))
+    else:
+        consensus_revenue = _naver_consensus_value(bundle, "매출액", forecast_year) * 1e8
+        consensus_ebit = _naver_consensus_value(bundle, "영업이익", forecast_year) * 1e8
+        consensus_growth = (
+            consensus_revenue / revenue - 1
+            if pd.notna(revenue) and revenue > 0 and pd.notna(consensus_revenue) and consensus_revenue > 0
+            else float("nan")
+        )
+        consensus_margin = (
+            consensus_ebit / consensus_revenue
+            if pd.notna(consensus_revenue) and consensus_revenue > 0 and pd.notna(consensus_ebit)
+            else float("nan")
+        )
+        consensus_source = "Naver"
+    # Ignore obviously broken consensus rows and fall back to historical data.
+    has_consensus = (
+        pd.notna(consensus_revenue)
+        and consensus_revenue > 0
+        and pd.notna(consensus_ebit)
+        and pd.notna(consensus_growth)
+        and -0.5 <= consensus_growth <= 3.0
+        and pd.notna(consensus_margin)
+        and -0.5 <= consensus_margin <= 0.8
+    )
+    if not has_consensus:
+        consensus_revenue = consensus_ebit = consensus_growth = consensus_margin = float("nan")
+
+    # --- tax rate --------------------------------------------------------
+    tax_rates: list[float] = []
+    for _, row in annual.tail(5).iterrows():
+        pretax = row.get("PretaxIncome")
+        tax = row.get("TaxProvision")
+        if pd.notna(pretax) and pd.notna(tax) and pretax > 0:
+            tax_rates.append(tax / pretax)
+    average_tax = float(np.mean(tax_rates[-3:])) if tax_rates else float("nan")
+    # 세액공제 등으로 유효세율이 비정상적으로 낮으면 법인세율 22%를 기본값으로 사용
+    tax_rate = average_tax if pd.notna(average_tax) and 0.10 <= average_tax <= 0.40 else 0.22
+
+    # --- LTM / 정상화 EBITDA ---------------------------------------------
+    ebitda_ltm = ebitda
+    if quarterly is not None and not quarterly.empty and "EBITDA" in quarterly.columns:
+        ltm = pd.to_numeric(quarterly["EBITDA"], errors="coerce").dropna().sort_index().tail(4)
+        if len(ltm) == 4:
+            ebitda_ltm = float(ltm.sum())
+
+    ebitda_series = _series(annual, "EBITDA").dropna().sort_index().tail(3)
+    ebitda_3y = float(ebitda_series.mean()) if len(ebitda_series) >= 2 else ebitda
+
+    # --- ROE / payout ----------------------------------------------------
+    equity_series = _series(annual, "StockholdersEquity").dropna().sort_index()
+    if len(equity_series) >= 2:
+        average_equity = float((equity_series.iloc[-1] + equity_series.iloc[-2]) / 2)
+    else:
+        average_equity = equity
+    roe = (
+        net_income / average_equity
+        if pd.notna(average_equity) and average_equity > 0 and pd.notna(net_income)
+        else float("nan")
+    )
+    if pd.isna(roe):
+        roe = _naver_actual(bundle, "ROE") / 100
+    roe = _clip(roe, -0.20, 0.60, 0.10)
+
+    dps = metrics.get("dividend", float("nan"))
+    eps = _naver_actual(bundle, "EPS")
+    if pd.isna(eps):
+        eps = metrics.get("eps", float("nan"))
+    payout = dps / eps if pd.notna(dps) and pd.notna(eps) and eps > 0 else 0.20
+    payout = _clip(payout, 0.0, 1.0, 0.20)
+
+    # --- consensus anchors for RIM / EV/EBITDA ---------------------------
+    equity_annual = _latest(annual, "StockholdersEquity")
+    if us_consensus:
+        consensus_net_income = float(
+            us_consensus.get("net_income", float("nan"))
+        )
+        consensus_eps = float(us_consensus.get("eps", float("nan")))
+        consensus_bps = float(us_consensus.get("bps", float("nan")))
+        consensus_dps = float(us_consensus.get("dps", float("nan")))
+        consensus_payout = float(us_consensus.get("payout", float("nan")))
+    else:
+        consensus_net_income = _naver_consensus_value(bundle, "당기순이익", forecast_year) * 1e8
+        consensus_eps = _naver_consensus_value(bundle, "EPS", forecast_year)
+        consensus_bps = _naver_consensus_value(bundle, "BPS", forecast_year)
+        consensus_dps = _naver_consensus_value(bundle, "주당배당금", forecast_year)
+        consensus_payout = (
+            consensus_dps / consensus_eps
+            if pd.notna(consensus_dps)
+            and pd.notna(consensus_eps)
+            and consensus_eps > 0
+            and consensus_dps >= 0
+            else float("nan")
+        )
+    has_consensus_rim = (
+        pd.notna(consensus_net_income)
+        and consensus_net_income > 0
+        and pd.notna(equity_annual)
+        and equity_annual > 0
+    )
+    rim_book_value = equity_annual if has_consensus_rim else equity
+    rim_roe_start = (
+        consensus_net_income / rim_book_value if has_consensus_rim else roe
+    )
+    rim_roe_start_average = roe
+    if has_consensus_rim:
+        average_payout = (
+            consensus_payout
+            if pd.notna(consensus_payout) and 0 <= consensus_payout <= 1
+            else payout
+        )
+        projected_equity = rim_book_value + consensus_net_income * (
+            1 - average_payout
+        )
+        average_equity = (rim_book_value + projected_equity) / 2
+        if average_equity > 0:
+            rim_roe_start_average = consensus_net_income / average_equity
+    rim_payout = (
+        consensus_payout
+        if has_consensus_rim
+        and pd.notna(consensus_payout)
+        and 0.0 <= consensus_payout <= 1.0
+        else payout
+    )
+    consensus_ebitda = (
+        consensus_ebit + da_pct * consensus_revenue
+        if has_consensus
+        and pd.notna(consensus_ebit)
+        and pd.notna(consensus_revenue)
+        and consensus_revenue > 0
+        else float("nan")
+    )
+
+    # --- multi-year consensus -------------------------------------------
+    consensus_years: dict[int, dict[str, float]] = {}
+    if has_consensus:
+        consensus_years[forecast_year] = {
+            "source": consensus_source,
+            "revenue": consensus_revenue,
+            "ebit": consensus_ebit,
+            "margin": consensus_margin,
+            "eps": consensus_eps,
+            "net_income": consensus_net_income,
+            "dps": consensus_dps,
+            "payout": consensus_payout,
+            "bps": consensus_bps,
+        }
+    rolling_bps = (
+        consensus_bps
+        if pd.notna(consensus_bps)
+        else (
+            equity / shares
+            if pd.notna(equity) and pd.notna(shares) and shares > 0
+            else float("nan")
+        )
+    )
+    current_dps = metrics.get("dividend", float("nan"))
+    base_margin = consensus_margin if pd.notna(consensus_margin) else ebit_margin
+    for estimate in getattr(bundle, "consensus_estimates", []) or []:
+        try:
+            year = int(estimate.get("year"))
+        except (TypeError, ValueError):
+            continue
+        if year <= forecast_year or year in consensus_years:
+            continue
+        est_revenue = estimate.get("revenue")
+        if est_revenue is None or pd.isna(est_revenue) or est_revenue <= 0:
+            continue
+        is_fnguide = str(estimate.get("source", "")).lower() == "fnguide"
+        explicit_ebit = estimate.get("ebit")
+        explicit_net = estimate.get("net_income")
+        est_eps = estimate.get("eps")
+        if est_eps is None or pd.isna(est_eps):
+            if (
+                is_fnguide
+                and explicit_net is not None
+                and pd.notna(explicit_net)
+                and pd.notna(shares)
+                and shares > 0
+            ):
+                est_eps = float(explicit_net) / shares
+            else:
+                continue
+        est_eps = float(est_eps)
+        # Yahoo only provides revenue/EPS, so its EBIT is a margin-based
+        # estimate. FnGuide provides operating income directly.
+        if explicit_ebit is not None and pd.notna(explicit_ebit):
+            est_ebit = float(explicit_ebit)
+            est_margin = est_ebit / est_revenue
+        else:
+            if not is_fnguide and est_eps <= 0:
+                continue
+            est_margin = (
+                base_margin if pd.notna(base_margin) else ebit_margin
+            )
+            est_ebit = (
+                est_revenue * est_margin if pd.notna(est_margin) else float("nan")
+            )
+        if not is_fnguide and est_eps <= 0:
+            continue
+        # Prefer EPS × our common share count to stay consistent with the
+        # per-share valuation, even when FnGuide's net income is consolidated.
+        est_net = (
+            est_eps * shares
+            if pd.notna(shares)
+            else (
+                float(explicit_net)
+                if explicit_net is not None and pd.notna(explicit_net)
+                else float("nan")
+            )
+        )
+        if est_eps > 0:
+            est_payout = (
+                consensus_payout
+                if pd.notna(consensus_payout)
+                and 0 <= consensus_payout <= 1
+                else (current_dps / est_eps if pd.notna(current_dps) else payout)
+            )
+        else:
+            est_payout = 0.0
+        if pd.isna(est_payout) or not 0 <= est_payout <= 1:
+            est_payout = payout
+        est_bps = (
+            rolling_bps + est_eps * (1 - est_payout)
+            if pd.notna(rolling_bps)
+            else float("nan")
+        )
+        consensus_years[year] = {
+            "source": "FnGuide" if is_fnguide else "Yahoo",
+            "revenue": float(est_revenue),
+            "ebit": float(est_ebit) if pd.notna(est_ebit) else float("nan"),
+            "margin": float(est_margin) if pd.notna(est_margin) else float("nan"),
+            "eps": est_eps,
+            "net_income": float(est_net) if pd.notna(est_net) else float("nan"),
+            "dps": (
+                float(consensus_dps)
+                if pd.notna(consensus_dps)
+                else (float(current_dps) if pd.notna(current_dps) else float("nan"))
+            ),
+            "payout": float(est_payout),
+            "bps": float(est_bps) if pd.notna(est_bps) else float("nan"),
+        }
+        if pd.notna(est_bps):
+            rolling_bps = est_bps
+
+    # --- discount rates --------------------------------------------------
+    market_key = str(profile.market).upper()
+    if market_key == "KOSPI":
+        ke = 0.09
+    elif market_key == "US":
+        ke = 0.085
+    else:
+        ke = 0.11
+    equity_mv = profile.market_cap if pd.notna(profile.market_cap) and profile.market_cap > 0 else equity
+    debt_value = debt if pd.notna(debt) and debt > 0 else 0.0
+    if pd.notna(equity_mv) and equity_mv > 0:
+        total_capital = equity_mv + debt_value
+        wacc = (equity_mv / total_capital) * ke + (debt_value / total_capital) * 0.045 * (1 - tax_rate)
+    else:
+        wacc = ke
+    wacc = _clip(wacc, 0.05, 0.20, ke)
+
+    roe_terminal = max(ke, min(roe * 0.7, ke + 0.03))
+    roe_terminal = _clip(roe_terminal, -0.10, 0.50, ke)
+
+    # 현재 시장 배수를 그대로 쓰면 적정주가가 현재가와 같아지므로,
+    # 기본 목표배수는 시장 구분에 따른 관행값을 사용하고 현재 배수는 별도로 보여준다.
+    if market_key == "KOSPI":
+        ev_multiple = 7.0
+    elif market_key == "US":
+        ev_multiple = 20.0
+    else:
+        ev_multiple = 9.0
+    terminal_growth = 0.03 if market_key == "US" else 0.02
+
+    return {
+        "revenue": revenue,
+        "ebit": ebit,
+        "net_income": net_income,
+        "ebitda": ebitda,
+        "ebitda_ltm": ebitda_ltm,
+        "ebitda_3y": ebitda_3y,
+        "depreciation": depreciation,
+        "capex": capex,
+        "equity": equity,
+        "debt": debt,
+        "cash": cash,
+        "net_debt": net_debt,
+        "shares": shares,
+        "tax_rate": tax_rate,
+        "growth": growth,
+        "ebit_margin": ebit_margin,
+        "da_pct": da_pct,
+        "capex_pct": capex_pct,
+        "nwc_pct": nwc_pct,
+        "roe": roe,
+        "roe_terminal": roe_terminal,
+        "payout": payout,
+        "wacc": wacc,
+        "ke": ke,
+        "terminal_growth": terminal_growth,
+        "ev_multiple": ev_multiple,
+        "base_year": forecast_year,
+        "consensus_revenue": consensus_revenue,
+        "consensus_ebit": consensus_ebit,
+        "consensus_growth": consensus_growth,
+        "consensus_margin": consensus_margin,
+        "consensus_source": consensus_source,
+        "consensus_net_income": consensus_net_income,
+        "consensus_eps": consensus_eps,
+        "consensus_bps": consensus_bps,
+        "consensus_dps": consensus_dps,
+        "consensus_payout": consensus_payout,
+        "consensus_years": consensus_years,
+        "consensus_ebitda": consensus_ebitda,
+        "normalized_margin": normalized_margin,
+        "equity_annual": equity_annual,
+        "rim_book_value": rim_book_value,
+        "rim_roe_start": rim_roe_start,
+        "rim_roe_start_average": rim_roe_start_average,
+        "rim_payout": rim_payout,
+        "has_consensus_rim": has_consensus_rim,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Statement tables
+# ---------------------------------------------------------------------------
+INCOME_ROWS = [
+    ("TotalRevenue", "매출액"),
+    ("GrossProfit", "매출총이익"),
+    ("OperatingIncome", "영업이익"),
+    ("EBITDA", "EBITDA"),
+    ("ReconciledDepreciation", "감가상각비"),
+    ("PretaxIncome", "세전이익"),
+    ("TaxProvision", "법인세비용"),
+    ("NetIncome", "당기순이익"),
+    ("NetIncomeCommonStockholders", "지배주주순이익"),
+]
+
+BALANCE_ROWS = [
+    ("TotalAssets", "자산총계"),
+    ("CurrentAssets", "유동자산"),
+    ("CashAndCashEquivalents", "현금성자산"),
+    ("AccountsReceivable", "매출채권"),
+    ("Inventory", "재고자산"),
+    ("NetPPE", "유형자산"),
+    ("TotalLiabilities", "부채총계(추정)"),
+    ("TotalDebt", "이자부부채"),
+    ("CurrentLiabilities", "유동부채"),
+    ("LongTermDebt", "장기차입금"),
+    ("StockholdersEquity", "자본총계"),
+]
+
+CASHFLOW_ROWS = [
+    ("OperatingCashFlow", "영업활동현금흐름"),
+    ("CapitalExpenditure", "설비투자(Capex)"),
+    ("FreeCashFlow", "잉여현금흐름(FCF)"),
+]
+
+
+def _format_period(index_value, quarterly: bool) -> str:
+    timestamp = pd.Timestamp(index_value)
+    if quarterly:
+        return f"{timestamp.year}.{(timestamp.month - 1) // 3 + 1}Q"
+    if timestamp.month == 12:
+        return f"{timestamp.year}.12"
+    return f"{timestamp.year}.{timestamp.month:02d}"
+
+
+def statement_table(
+    df: pd.DataFrame | None,
+    row_defs: list[tuple[str, str]],
+    periods: int,
+    quarterly: bool,
+) -> pd.DataFrame:
+    if df is None or df.empty:
+        return pd.DataFrame()
+
+    work = df.copy()
+    if "TotalAssets" in work.columns and "StockholdersEquity" in work.columns:
+        work["TotalLiabilities"] = work["TotalAssets"] - work["StockholdersEquity"]
+    if "EBITDA" not in work.columns and {"OperatingIncome", "ReconciledDepreciation"} <= set(work.columns):
+        work["EBITDA"] = work["OperatingIncome"] + work["ReconciledDepreciation"]
+
+    series: dict[str, pd.Series] = {}
+    for field, label in row_defs:
+        if field in work.columns:
+            values = pd.to_numeric(work[field], errors="coerce").dropna()
+            if not values.empty:
+                series[label] = values
+
+    if not series:
+        return pd.DataFrame()
+
+    table = pd.DataFrame(series).T
+    table = table.sort_index(axis=1).iloc[:, -periods:]
+    table.columns = [_format_period(column, quarterly) for column in table.columns]
+    return table / unit_scale()
+
+
+def ratio_table(df: pd.DataFrame | None, quarterly: bool) -> pd.DataFrame:
+    if df is None or df.empty:
+        return pd.DataFrame()
+
+    revenue = _series(df, "TotalRevenue")
+    ebit = _series(df, "OperatingIncome")
+    net_income = _series(df, "NetIncome")
+    ebitda = _series(df, "EBITDA")
+    if ebitda.empty:
+        ebitda = ebit + _series(df, "ReconciledDepreciation")
+    assets = _series(df, "TotalAssets")
+    equity = _series(df, "StockholdersEquity")
+    current_assets = _series(df, "CurrentAssets")
+    current_liabilities = _series(df, "CurrentLiabilities")
+    free_cash_flow = _series(df, "FreeCashFlow")
+    interest = _series(df, "InterestExpense")
+
+    metrics = {
+        "매출 성장률(YoY)": revenue.pct_change(fill_method=None),
+        "영업이익률": ebit / revenue,
+        "순이익률": net_income / revenue,
+        "EBITDA 마진": ebitda / revenue,
+        "ROE": net_income / equity,
+        "ROA": net_income / assets,
+        "부채비율": (assets - equity) / equity,
+        "유동비율": current_assets / current_liabilities,
+        "FCF 마진": free_cash_flow / revenue,
+        "이자보상배율": ebit / interest,
+    }
+    table = pd.DataFrame(metrics).T.sort_index(axis=1)
+    table = table.replace([np.inf, -np.inf], np.nan)
+    table.columns = [_format_period(column, quarterly) for column in table.columns]
+    return table
+
+
+def format_ratio_table(table: pd.DataFrame) -> pd.DataFrame:
+    display = pd.DataFrame(index=table.index, columns=table.columns, dtype=object)
+    for label in table.index:
+        for column in table.columns:
+            value = table.loc[label, column]
+            if pd.isna(value):
+                display.loc[label, column] = "-"
+            elif label in {"유동비율", "이자보상배율"}:
+                display.loc[label, column] = f"{value:.2f}배"
+            else:
+                display.loc[label, column] = f"{value * 100:.2f}%"
+    return display
+
+
+NAVER_UNITS = {
+    "매출액": "매출액(억원)",
+    "영업이익": "영업이익(억원)",
+    "당기순이익": "당기순이익(억원)",
+    "지배주주순이익": "지배주주순이익(억원)",
+    "비지배주주순이익": "비지배주주순이익(억원)",
+}
+NAVER_PERCENT = {"영업이익률", "순이익률", "ROE", "부채비율", "당좌비율", "유보율"}
+NAVER_MULTIPLE = {"PER", "PBR"}
+NAVER_WON = {"EPS", "BPS", "주당배당금"}
+
+
+def naver_display(df: pd.DataFrame, consensus: set[str]) -> pd.DataFrame:
+    if df is None or df.empty:
+        return pd.DataFrame()
+    labels = [NAVER_UNITS.get(item, item) for item in df.index]
+    columns = [f"{column}{' (E)' if column in consensus else ''}" for column in df.columns]
+    display = pd.DataFrame(index=labels, columns=columns, dtype=object)
+    for item, label in zip(df.index, labels):
+        for column, display_column in zip(df.columns, columns):
+            value = df.loc[item, column]
+            if pd.isna(value):
+                text = "-"
+            elif item in NAVER_PERCENT:
+                text = f"{value:.2f}%"
+            elif item in NAVER_MULTIPLE:
+                text = f"{value:.2f}배"
+            elif item in NAVER_WON:
+                text = f"{value:,.0f}원"
+            else:
+                text = f"{value:,.0f}"
+            display.loc[label, display_column] = text
+    return display
+
+
+def yoy(df: pd.DataFrame | None, column: str) -> float:
+    series = _series(df, column).dropna().sort_index()
+    if len(series) < 2 or series.iloc[-2] == 0:
+        return float("nan")
+    return float(series.iloc[-1] / series.iloc[-2] - 1)
+
+
+# ---------------------------------------------------------------------------
+# UI components
+# ---------------------------------------------------------------------------
+def render_price_chart(prices: pd.DataFrame, height: int = 360) -> None:
+    if prices is None or prices.empty or "Close" not in prices.columns:
+        st.info("주가 데이터를 불러오지 못했습니다.")
+        return
+
+    ranges = {"1년": 1, "3년": 3, "5년": 5}
+    choice = st.radio("조회 기간", list(ranges), index=1, horizontal=True, key="price_range")
+    start = prices.index.max() - pd.DateOffset(years=ranges[choice])
+    subset = prices[prices.index >= start]
+
+    figure = go.Figure()
+    figure.add_trace(
+        go.Scatter(
+            x=subset.index,
+            y=subset["Close"],
+            mode="lines",
+            name="종가",
+            line=dict(color="#2E86DE", width=2),
+        )
+    )
+    figure.update_layout(
+        height=height,
+        margin=dict(l=10, r=10, t=10, b=10),
+        hovermode="x unified",
+        yaxis_title=f"주가({'달러' if _usd() else '원'})",
+        xaxis_title=None,
+        showlegend=False,
+    )
+    st.plotly_chart(figure, width="stretch")
+
+
+def _valuation_axis_upper(series: pd.Series, quantile: float = 0.97) -> float:
+    """Readable y-axis cap that keeps one-off multiple spikes from flattening the line."""
+    values = series.replace([np.inf, -np.inf], np.nan).dropna()
+    if values.empty:
+        return 1.0
+    upper = float(values.quantile(quantile))
+    if not np.isfinite(upper) or upper <= 0:
+        upper = float(values.max())
+    # Keep the true maximum when it is close to the quantile (avoids clipping
+    # normal ranges); only trim genuinely extreme one-off spikes.
+    if float(values.max()) <= upper * 1.35:
+        upper = float(values.max())
+    return max(upper * 1.05, float(values.median()) * 1.4, 0.1)
+
+
+def render_valuation_history(bundle: ds.StockBundle, years: int = 5) -> None:
+    history = ds.build_valuation_history(bundle, years=years)
+    if history is None or history.empty:
+        st.info("PER/PBR 이력 데이터를 계산할 수 없습니다.")
+        return
+
+    st.subheader(f"밸류에이션 추이 (최근 {years}년)")
+    st.caption(
+        "PER = 주가 ÷ 최근 4개 분기 EPS, PBR = 주가 ÷ 최근 분기 BPS입니다. "
+        "실적 발표 시점(연간 90일, 분기 45일 후)에 계단식으로 반영합니다."
+    )
+
+    specs = [("PER", "#2E86DE"), ("PBR", "#27AE60")]
+    columns = st.columns(2)
+    for column, (key, color) in zip(columns, specs):
+        with column:
+            series = (
+                history[key].dropna()
+                if key in history.columns
+                else pd.Series(dtype=float)
+            )
+            if series.empty:
+                st.info(f"{key} 이력을 계산할 수 없습니다.")
+                continue
+
+            average = float(series.mean())
+            latest = float(series.iloc[-1])
+            figure = go.Figure()
+            figure.add_trace(
+                go.Scatter(
+                    x=series.index,
+                    y=series.values,
+                    mode="lines",
+                    name=key,
+                    line=dict(color=color, width=1.8),
+                )
+            )
+            figure.add_hline(
+                y=average,
+                line_dash="dash",
+                line_color="#E74C3C",
+                annotation_text=f"평균 {average:.2f}배",
+                annotation_position="top left",
+            )
+            figure.update_layout(
+                height=300,
+                margin=dict(l=10, r=10, t=30, b=10),
+                hovermode="x unified",
+                yaxis_title=f"{key}(배)",
+                yaxis=dict(range=[0, _valuation_axis_upper(series)]),
+                showlegend=False,
+            )
+            st.plotly_chart(
+                figure,
+                width="stretch",
+                key=f"{key.lower()}_history_{bundle.profile.code}",
+            )
+            st.caption(
+                f"현재 {latest:.2f}배 · {years}년 평균 {average:.2f}배 · "
+                f"최고 {series.max():.2f}배 · 최저 {series.min():.2f}배"
+            )
+
+
+def _clear_selection() -> None:
+    for key in ("selected_code", "selected_name", "selected_market"):
+        st.session_state.pop(key, None)
+
+
+def render_sidebar() -> tuple[str, str, str] | None:
+    st.sidebar.title("📈 Stock Valuation")
+    page = st.sidebar.radio(
+        "페이지",
+        ["대시보드", "세부 재무 정보", "밸류에이션", "계산기준"],
+        key="page",
+    )
+
+    if page == "계산기준":
+        st.sidebar.divider()
+        st.sidebar.caption("데이터: FinanceDataReader · Naver Finance · Yahoo Finance")
+        return page, "", ""
+
+    st.sidebar.divider()
+    market_group = st.sidebar.radio(
+        "시장",
+        ["한국", "미국"],
+        horizontal=True,
+        key="market_group",
+        on_change=_clear_selection,
+    )
+    region = "US" if market_group == "미국" else "KR"
+
+    st.sidebar.subheader("종목 검색")
+
+    try:
+        listing = load_listing(region)
+    except Exception as exc:
+        st.sidebar.error(f"종목 목록을 불러오지 못했습니다: {exc}")
+        return None
+
+    if listing.empty:
+        st.sidebar.error("종목 목록이 비어 있습니다.")
+        return None
+
+    query = st.sidebar.text_input(
+        "종목명 또는 코드",
+        placeholder=(
+            "예: Apple, AAPL" if region == "US" else "예: 삼성전자, 005930"
+        ),
+        key="stock_query",
+    )
+
+    if query.strip():
+        matches = ds.search_stocks(listing, query)
+        if matches.empty:
+            st.sidebar.warning("검색 결과가 없습니다.")
+        else:
+            labels = [f"{row.Name} ({row.Code}) · {row.Market}" for row in matches.itertuples()]
+            selected_index = st.sidebar.selectbox(
+                "검색 결과",
+                options=range(len(labels)),
+                format_func=lambda index: labels[index],
+                key=f"search_result_{query}",
+            )
+            if st.sidebar.button("조회", type="primary", width="stretch"):
+                row = matches.iloc[selected_index]
+                st.session_state["selected_code"] = str(row["Code"])
+                st.session_state["selected_name"] = str(row["Name"])
+                st.session_state["selected_market"] = str(row["Market"])
+
+    if "selected_code" not in st.session_state:
+        st.sidebar.caption("종목을 검색한 뒤 조회 버튼을 눌러주세요.")
+        st.sidebar.divider()
+        st.sidebar.caption("데이터: FinanceDataReader · Naver Finance · Yahoo Finance")
+        return None
+
+    code = st.session_state["selected_code"]
+    name = st.session_state.get("selected_name", code)
+    market = st.session_state.get("selected_market", "")
+
+    st.sidebar.success(f"선택됨: {name} ({code})")
+    if st.sidebar.button("선택 해제", width="stretch"):
+        for key in ("selected_code", "selected_name", "selected_market"):
+            st.session_state.pop(key, None)
+        st.rerun()
+
+    st.sidebar.divider()
+    st.sidebar.caption("데이터: FinanceDataReader · Naver Finance · Yahoo Finance")
+    return page, code, market
+
+
+def get_bundle(code: str, market: str) -> ds.StockBundle | None:
+    region = "US" if str(market).upper() == "US" else "KR"
+    try:
+        listing = load_listing(region)
+    except Exception as exc:
+        st.error(f"종목 목록을 불러오지 못했습니다: {exc}")
+        return None
+
+    rows = listing[listing["Code"] == code]
+    if rows.empty:
+        st.error(f"종목 코드 {code}를 찾을 수 없습니다.")
+        return None
+    row = rows.iloc[0]
+    industry = str(row.get("Industry", "") or "")
+    peers: tuple[str, ...] = ()
+    if region == "US" and "Industry" in listing.columns and industry:
+        peer_rows = listing[
+            (listing["Industry"] == industry) & (listing["Code"] != code)
+        ]
+        peers = tuple(peer_rows["Code"].head(6).tolist())
+
+    try:
+        return load_bundle(
+            code,
+            str(row["Name"]),
+            str(row["Market"]),
+            float(row["Close"]) if pd.notna(row["Close"]) else 0.0,
+            float(row["Marcap"]) if pd.notna(row["Marcap"]) else 0.0,
+            float(row["Stocks"]) if pd.notna(row["Stocks"]) else 0.0,
+            peers=peers,
+            industry=industry,
+        )
+    except Exception as exc:
+        st.error(f"데이터를 불러오는 중 오류가 발생했습니다: {type(exc).__name__} - {exc}")
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Pages
+# ---------------------------------------------------------------------------
+def render_dashboard(bundle: ds.StockBundle) -> None:
+    profile = bundle.profile
+    _set_currency(profile.currency)
+    defaults = compute_defaults(bundle)
+
+    st.title("Financial Reporting and Valuation")
+    st.caption(f"{profile.name} ({profile.code}) · {profile.market}")
+
+    prices = bundle.prices
+    if prices is not None and not prices.empty and "Close" in prices.columns and len(prices) >= 2:
+        change = prices["Close"].iloc[-1] - prices["Close"].iloc[-2]
+        change_pct = change / prices["Close"].iloc[-2] if prices["Close"].iloc[-2] else float("nan")
+        price_date = pd.Timestamp(prices.index[-1]).strftime("%Y-%m-%d")
+    else:
+        change = float("nan")
+        change_pct = float("nan")
+        price_date = "-"
+
+    per = float("nan")
+    pbr = float("nan")
+    if pd.notna(profile.price):
+        eps = bundle.metrics.get("eps", float("nan"))
+        bps = bundle.metrics.get("bps", float("nan"))
+        if pd.notna(eps) and eps > 0:
+            per = profile.price / eps
+        if pd.notna(bps) and bps > 0:
+            pbr = profile.price / bps
+
+    columns = st.columns(6)
+    columns[0].metric("현재가", fmt_price(profile.price), delta=fmt_pct(change_pct, signed=True), border=True)
+    columns[1].metric("시가총액", fmt_market_cap(profile.market_cap), border=True)
+    columns[2].metric("PER", fmt_multiple(per), border=True)
+    columns[3].metric("PBR", fmt_multiple(pbr), border=True)
+    columns[4].metric("ROE", fmt_pct(defaults["roe"]), border=True)
+    columns[5].metric("배당수익률", fmt_pct(bundle.metrics.get("dividend_yield", float("nan"))), border=True)
+    st.caption(f"주가 기준일: {price_date} · PER/PBR은 최근 EPS/BPS 기준으로 재계산")
+
+    st.divider()
+    left, right = st.columns([2.2, 1])
+    with left:
+        st.subheader("주가 추이")
+        render_price_chart(prices)
+    with right:
+        st.subheader("투자 지표")
+        st.metric("52주 최고", fmt_price(profile.high_52w))
+        st.metric("52주 최저", fmt_price(profile.low_52w))
+        st.metric("EPS", fmt_price(bundle.metrics.get("eps", float("nan"))))
+        st.metric("BPS", fmt_price(bundle.metrics.get("bps", float("nan"))))
+        st.metric("주당배당금", fmt_price(bundle.metrics.get("dividend", float("nan"))))
+        st.metric("발행주식수", f"{profile.shares / 1e6:,.1f}백만주" if pd.notna(profile.shares) else "-")
+        st.metric(
+            "동일 업종 PER",
+            fmt_multiple(getattr(bundle, "industry_per", float("nan"))),
+        )
+        st.caption(
+            "동일 업종 피어 PER 중앙값"
+            + (
+                f" · {profile.industry}"
+                if getattr(profile, "industry", "")
+                else ""
+            )
+        )
+
+    st.divider()
+    render_valuation_history(bundle)
+
+    st.divider()
+    st.subheader("최근 연간 실적")
+    metric_columns = st.columns(5)
+    items = [
+        ("매출액", "TotalRevenue"),
+        ("영업이익", "OperatingIncome"),
+        ("당기순이익", "NetIncome"),
+        ("EBITDA", "EBITDA"),
+        ("잉여현금흐름", "FreeCashFlow"),
+    ]
+    for column, (label, field) in zip(metric_columns, items):
+        value = _latest(bundle.annual, field)
+        if label == "EBITDA" and pd.isna(value):
+            value = defaults["ebitda"]
+        column.metric(label, fmt_eok(value), delta=fmt_pct(yoy(bundle.annual, field), signed=True), border=True)
+
+    st.divider()
+    st.subheader("실적 및 컨센서스")
+    if bundle.naver_annual is not None and not bundle.naver_annual.empty:
+        st.dataframe(naver_display(bundle.naver_annual, bundle.naver_consensus), width="stretch")
+        st.caption("(E)는 컨센서스 추정치입니다. 재무 항목은 억원, EPS/BPS/주당배당금은 원, 비율은 %입니다.")
+    elif str(profile.market).upper() == "US":
+        us_consensus = getattr(bundle, "consensus", {}) or {}
+        if us_consensus:
+            consensus_year = int(defaults.get("base_year") or 0)
+            st.markdown(f"**{consensus_year}E Yahoo 컨센서스**")
+            consensus_columns = st.columns(3)
+            consensus_columns[0].metric(
+                "매출액",
+                fmt_eok(us_consensus.get("revenue", float("nan"))),
+                border=True,
+            )
+            consensus_columns[1].metric(
+                "영업이익(추정)",
+                fmt_eok(us_consensus.get("ebit", float("nan"))),
+                border=True,
+            )
+            consensus_columns[2].metric(
+                "EPS",
+                fmt_price(us_consensus.get("eps", float("nan"))),
+                border=True,
+            )
+            st.caption(
+                "Yahoo 매출·EPS 추정치를 사용하며, 영업이익은 최근 영업이익률로 추정했습니다."
+            )
+        else:
+            st.info(
+                "미국 주식은 네이버 요약 대신 Yahoo Finance 재무제표를 사용합니다. "
+                "'세부 재무 정보' 페이지를 확인하세요."
+            )
+    else:
+        st.info("네이버 금융 요약 데이터를 불러오지 못했습니다.")
+
+    st.divider()
+    st.subheader("기본 가정 밸류에이션")
+    st.caption(
+        "아래 값은 최근 재무제표와 컨센서스 기반 기본 가정입니다. "
+        "세부 조정은 '밸류에이션' 페이지에서 할 수 있습니다."
+    )
+
+    dcf_result = rim_result = ev_result = None
+    try:
+        dcf_result = val.run_dcf(default_dcf_inputs(defaults))
+    except ValueError:
+        pass
+    try:
+        rim_result = val.run_rim(default_rim_inputs(defaults))
+    except ValueError:
+        pass
+    try:
+        ev_result = val.run_ev_ebitda(default_ev_inputs(defaults))
+    except ValueError:
+        pass
+
+    forecast_year = int(defaults["base_year"])
+    base_note = f"WACC {defaults['wacc'] * 100:.1f}% · g {defaults['terminal_growth'] * 100:.1f}%"
+    consensus_source = defaults.get("consensus_source", "Naver")
+    if pd.notna(defaults.get("consensus_revenue", float("nan"))):
+        dcf_note = (
+            f"{forecast_year}E {consensus_source} 컨센서스 · " + base_note
+        )
+    else:
+        dcf_note = base_note
+
+    rim_note = f"Ke {defaults['ke'] * 100:.1f}% · 영구 ROE {defaults['roe_terminal'] * 100:.1f}%"
+    if defaults.get("has_consensus_rim", False):
+        rim_note = (
+            f"{forecast_year}E {consensus_source} 컨센서스 ROE "
+            f"{defaults['rim_roe_start'] * 100:.1f}% · " + rim_note
+        )
+
+    if pd.notna(defaults.get("consensus_ebitda", float("nan"))):
+        ev_note = (
+            f"{forecast_year}E {consensus_source} 컨센서스 EBITDA "
+            f"{fmt_eok(defaults['consensus_ebitda'])} · "
+            f"{defaults['ev_multiple']:.1f}배"
+        )
+    else:
+        ev_note = f"LTM EBITDA {fmt_eok(defaults['ebitda_ltm'])} · {defaults['ev_multiple']:.1f}배"
+
+    columns = st.columns(3)
+    cards = [
+        ("DCF (FCFF)", dcf_result, dcf_note),
+        ("RIM", rim_result, rim_note),
+        ("EV/EBITDA", ev_result, ev_note),
+    ]
+    rim_book_value = defaults.get("rim_book_value", float("nan"))
+    rim_unavailable = pd.notna(rim_book_value) and rim_book_value <= 0
+    for column, (label, result, note) in zip(columns, cards):
+        if result is None:
+            help_text = (
+                "자기자본이 음수여서 RIM을 계산할 수 없습니다. "
+                "DCF 또는 EV/EBITDA를 사용하세요."
+                if label == "RIM" and rim_unavailable
+                else "기초 데이터가 부족합니다."
+            )
+            column.metric(label, "-", help=help_text, border=True)
+        else:
+            column.metric(
+                label,
+                fmt_price(result.value_per_share),
+                delta=fmt_pct(val.upside(result.value_per_share, profile.price), signed=True),
+                help=note,
+                border=True,
+            )
+
+    if bundle.annual is None or bundle.annual.empty:
+        st.warning("Yahoo Finance 상세 재무제표를 불러오지 못했습니다. 네이버 요약값과 직접 입력으로 계산합니다.")
+
+
+def default_dcf_inputs(
+    defaults: dict[str, float], consensus_mode: bool = True
+) -> val.DCFInputs:
+    consensus_revenue = defaults.get("consensus_revenue", float("nan"))
+    consensus_ebit = defaults.get("consensus_ebit", float("nan"))
+    first_revenue = None
+    first_ebit = None
+    if pd.notna(consensus_revenue) and consensus_revenue > 0:
+        first_revenue = float(consensus_revenue)
+        first_ebit = (
+            float(consensus_ebit)
+            if pd.notna(consensus_ebit)
+            else first_revenue * defaults["ebit_margin"]
+        )
+    elif pd.notna(defaults["revenue"]):
+        first_revenue = defaults["revenue"] * (1 + defaults["growth"])
+        first_ebit = first_revenue * defaults["ebit_margin"]
+
+    consensus_years = defaults.get("consensus_years", {}) if consensus_mode else {}
+    consensus_revenues = {}
+    consensus_ebits = {}
+    for year, data in (consensus_years or {}).items():
+        revenue = data.get("revenue")
+        ebit = data.get("ebit")
+        if pd.notna(revenue):
+            consensus_revenues[int(year)] = float(revenue)
+        if pd.notna(ebit):
+            consensus_ebits[int(year)] = float(ebit)
+
+    return val.DCFInputs(
+        base_revenue=defaults["revenue"],
+        ebit_margin=defaults["ebit_margin"],
+        tax_rate=defaults["tax_rate"],
+        da_pct=defaults["da_pct"],
+        capex_pct=defaults["capex_pct"],
+        nwc_pct=defaults["nwc_pct"],
+        growth_start=defaults["growth"],
+        years=5,
+        wacc=defaults["wacc"],
+        terminal_growth=defaults["terminal_growth"],
+        net_debt=defaults["net_debt"],
+        shares=defaults["shares"],
+        base_year=defaults["base_year"],
+        first_year_revenue=first_revenue,
+        first_year_ebit=first_ebit,
+        normalized_margin=defaults["normalized_margin"],
+        consensus_revenues=consensus_revenues or None,
+        consensus_ebits=consensus_ebits or None,
+    )
+
+
+def default_rim_inputs(
+    defaults: dict[str, float], consensus_mode: bool = True
+) -> val.RIMInputs:
+    consensus_years = defaults.get("consensus_years", {}) if consensus_mode else {}
+    consensus_net_incomes = {}
+    consensus_payouts = {}
+    for year, data in (consensus_years or {}).items():
+        net_income = data.get("net_income")
+        payout = data.get("payout")
+        if pd.notna(net_income):
+            consensus_net_incomes[int(year)] = float(net_income)
+        if pd.notna(payout):
+            consensus_payouts[int(year)] = float(payout)
+
+    return val.RIMInputs(
+        book_value=defaults["rim_book_value"],
+        shares=defaults["shares"],
+        roe_start=defaults["rim_roe_start"],
+        roe_terminal=defaults["roe_terminal"],
+        payout_ratio=defaults["rim_payout"],
+        years=5,
+        cost_of_equity=defaults["ke"],
+        terminal_growth=defaults["terminal_growth"],
+        base_year=defaults["base_year"],
+        consensus_net_incomes=consensus_net_incomes or None,
+        consensus_payout_ratios=consensus_payouts or None,
+        roe_basis="beginning",
+    )
+
+
+def default_ev_inputs(
+    defaults: dict[str, float], year: int | None = None
+) -> val.EVEBITDAInputs:
+    consensus_years = defaults.get("consensus_years", {}) or {}
+    if year is not None and year in consensus_years:
+        data = consensus_years[year]
+        ebitda = data.get("ebit", float("nan")) + defaults["da_pct"] * data.get(
+            "revenue", float("nan")
+        )
+    else:
+        ebitda = defaults.get("consensus_ebitda", float("nan"))
+    if pd.isna(ebitda) or ebitda <= 0:
+        ebitda = defaults["ebitda_ltm"]
+    return val.EVEBITDAInputs(
+        ebitda=ebitda,
+        multiple=defaults["ev_multiple"],
+        net_debt=defaults["net_debt"],
+        shares=defaults["shares"],
+    )
+
+
+def render_financials(bundle: ds.StockBundle) -> None:
+    profile = bundle.profile
+    _set_currency(profile.currency)
+    defaults = compute_defaults(bundle)
+
+    st.title("📑 세부 재무 정보")
+    st.caption(f"{profile.name} ({profile.code}) · 단위: {unit_label()}")
+
+    if bundle.annual is None or bundle.annual.empty:
+        st.warning("Yahoo Finance 상세 재무제표를 불러오지 못했습니다.")
+    elif int(pd.Timestamp(bundle.annual.index[-1]).year) < CURRENT_YEAR - 1:
+        st.warning("최근 회계연도 재무제표가 없습니다. 데이터가 오래되었을 수 있습니다.")
+
+    st.subheader("최근 연간 주요 지표")
+    first_row = st.columns(5)
+    first_row[0].metric("매출액", fmt_eok(defaults["revenue"]), border=True)
+    first_row[1].metric("영업이익", fmt_eok(defaults["ebit"]), border=True)
+    first_row[2].metric("당기순이익", fmt_eok(defaults["net_income"]), border=True)
+    first_row[3].metric("EBITDA", fmt_eok(defaults["ebitda"]), border=True)
+    first_row[4].metric("FCF", fmt_eok(_latest(bundle.annual, "FreeCashFlow")), border=True)
+
+    total_assets = _latest_any([bundle.quarterly, bundle.annual], "TotalAssets")
+    if pd.notna(total_assets) and pd.notna(defaults["equity"]) and defaults["equity"] > 0:
+        debt_ratio = (total_assets - defaults["equity"]) / defaults["equity"]
+    else:
+        debt_ratio = float("nan")
+
+    second_row = st.columns(5)
+    second_row[0].metric("자산총계", fmt_eok(total_assets), border=True)
+    second_row[1].metric("자본총계", fmt_eok(defaults["equity"]), border=True)
+    second_row[2].metric("현금성자산", fmt_eok(defaults["cash"]), border=True)
+    second_row[3].metric("순차입금", fmt_eok(defaults["net_debt"]), border=True)
+    second_row[4].metric("부채비율", fmt_pct(debt_ratio), border=True)
+
+    st.divider()
+    period = st.radio("기간", ["연간", "분기"], horizontal=True, key="financial_period")
+    quarterly = period == "분기"
+    raw = bundle.quarterly if quarterly else bundle.annual
+    periods = 8 if quarterly else 6
+
+    tabs = st.tabs(["손익계산서", "재무상태표", "현금흐름표", "주요 재무비율", "네이버 요약"])
+
+    with tabs[0]:
+        table = statement_table(raw, INCOME_ROWS, periods, quarterly)
+        if table.empty:
+            st.info("손익계산서 데이터가 없습니다.")
+        else:
+            st.dataframe(table.style.format("{:,.0f}", na_rep="-"), width="stretch")
+            st.download_button(
+                "CSV 다운로드",
+                table.to_csv().encode("utf-8-sig"),
+                file_name=f"{profile.code}_income_{period}.csv",
+                mime="text/csv",
+            )
+
+    with tabs[1]:
+        table = statement_table(raw, BALANCE_ROWS, periods, quarterly)
+        if table.empty:
+            st.info("재무상태표 데이터가 없습니다.")
+        else:
+            st.dataframe(table.style.format("{:,.0f}", na_rep="-"), width="stretch")
+            st.caption("부채총계(추정) = 자산총계 - 자본총계, 이자부부채 = TotalDebt")
+            st.download_button(
+                "CSV 다운로드",
+                table.to_csv().encode("utf-8-sig"),
+                file_name=f"{profile.code}_balance_{period}.csv",
+                mime="text/csv",
+            )
+
+    with tabs[2]:
+        table = statement_table(raw, CASHFLOW_ROWS, periods, quarterly)
+        if table.empty:
+            st.info("현금흐름표 데이터가 없습니다.")
+        else:
+            st.dataframe(table.style.format("{:,.0f}", na_rep="-"), width="stretch")
+            st.caption("설비투자(Capex)는 현금 유출이므로 음수로 표시됩니다.")
+            st.download_button(
+                "CSV 다운로드",
+                table.to_csv().encode("utf-8-sig"),
+                file_name=f"{profile.code}_cashflow_{period}.csv",
+                mime="text/csv",
+            )
+
+    with tabs[3]:
+        ratios = ratio_table(raw, quarterly)
+        if ratios.empty:
+            st.info("재무비율을 계산할 데이터가 없습니다.")
+        else:
+            st.dataframe(format_ratio_table(ratios), width="stretch")
+            st.caption("ROE/ROA는 기말 잔액 기준, 매출 성장률은 전기 대비입니다.")
+
+    with tabs[4]:
+        if str(profile.market).upper() == "US":
+            st.info(
+                "미국 주식은 네이버 요약/컨센서스 대신 Yahoo Finance 재무제표를 "
+                "사용합니다. 위의 손익·재무상태·현금흐름 표를 확인하세요."
+            )
+        else:
+            naver_df = bundle.naver_quarterly if quarterly else bundle.naver_annual
+            naver_consensus = (
+                bundle.naver_quarterly_consensus
+                if quarterly
+                else bundle.naver_consensus
+            )
+            if naver_df is None or naver_df.empty:
+                st.info("네이버 요약 데이터가 없습니다.")
+            else:
+                st.dataframe(naver_display(naver_df, naver_consensus), width="stretch")
+                st.caption("(E)는 컨센서스 추정치입니다.")
+
+    with st.expander("원본 데이터 확인"):
+        st.caption("Yahoo Finance 원본 통화 기준입니다. (미국: USD, 한국: KRW)")
+        st.write("연간 재무제표 (Yahoo Finance)")
+        st.dataframe(bundle.annual.tail(6), width="stretch")
+        st.write("분기 재무제표 (Yahoo Finance)")
+        st.dataframe(bundle.quarterly.tail(8), width="stretch")
+
+
+def render_valuation(bundle: ds.StockBundle) -> None:
+    profile = bundle.profile
+    _set_currency(profile.currency)
+    defaults = compute_defaults(bundle)
+    code = profile.code
+
+    st.title("🧮 밸류에이션")
+    st.caption(f"{profile.name} ({profile.code}) · 현재가 {fmt_price(profile.price)}")
+
+    if defaults["shares"] is None or pd.isna(defaults["shares"]) or defaults["shares"] <= 0:
+        st.error("발행주식수를 확인할 수 없어 밸류에이션을 계산할 수 없습니다.")
+        return
+
+    dcf_result: val.DCFResult | None = None
+    rim_result: val.RIMResult | None = None
+    ev_result: val.EVEBITDAResult | None = None
+    dcf_inputs: val.DCFInputs | None = None
+    rim_inputs: val.RIMInputs | None = None
+    ev_inputs: val.EVEBITDAInputs | None = None
+
+    tab_dcf, tab_rim, tab_ev, tab_scenario, tab_summary = st.tabs(
+        ["DCF (FCFF)", "RIM", "EV/EBITDA", "시나리오", "종합 비교"]
+    )
+
+    # ------------------------------------------------------------------
+    # DCF
+    # ------------------------------------------------------------------
+    with tab_dcf:
+        st.subheader("DCF (FCFF) — 기업가치 평가")
+        st.caption("FCFF = NOPAT + 감가상각비 - 설비투자 - 순운전자본 증가")
+
+        forecast_year = int(defaults["base_year"])
+        dcf_consensus_years = defaults.get("consensus_years", {}) or {}
+        dcf_mode_options = ["기본 모드 (자동 추정)", "매뉴얼 모드 (직접 입력)"]
+        if dcf_consensus_years:
+            dcf_mode_options.insert(0, "컨센서스 모드 (연도별 반영)")
+        mode = st.radio(
+            "DCF 입력 모드",
+            dcf_mode_options,
+            horizontal=True,
+            key=f"dcf_mode_{code}",
+            help="컨센서스 모드는 연도별 컨센서스가 있는 해는 해당 값을 사용하고, "
+            "이후 해는 성장률·마진 정상화로 계산합니다. "
+            f"기본 모드는 {forecast_year}E 컨센서스와 가정으로 자동 추정하며, "
+            f"매뉴얼 모드는 {forecast_year + 1}E 이후 매출액·영업이익·감가상각비·"
+            "설비투자·순운전자본을 직접 입력합니다.",
+        )
+        manual_mode = mode.startswith("매뉴얼")
+        consensus_mode = mode.startswith("컨센서스")
+
+        left, right = st.columns(2)
+        with left:
+            st.markdown("**기초 데이터**")
+            revenue_eok = st.number_input(
+                f"기초 매출액 ({unit_label()})",
+                min_value=0.0,
+                value=max(0.0, defaults["revenue"] / unit_scale()) if pd.notna(defaults["revenue"]) else 0.0,
+                step=100.0,
+                key=f"dcf_revenue_{code}",
+                help="최근 확정 연간 매출입니다.",
+            )
+
+            consensus_revenue = defaults.get("consensus_revenue", float("nan"))
+            consensus_margin = defaults.get("consensus_margin", float("nan"))
+            first_revenue_default = (
+                float(consensus_revenue / unit_scale())
+                if pd.notna(consensus_revenue)
+                else float(
+                    defaults["revenue"] * (1 + defaults["growth"]) / unit_scale()
+                )
+            )
+            first_revenue_eok = st.number_input(
+                f"{forecast_year}E 매출액 ({unit_label()})",
+                min_value=0.0,
+                value=max(0.0, first_revenue_default),
+                step=100.0,
+                key=f"dcf_first_revenue_{code}",
+                help="첫 예측연도 매출입니다. 당해년도 컨센서스가 기본값입니다.",
+            )
+            if not manual_mode:
+                ebit_margin_pct = st.number_input(
+                    "정상화 영업이익률 (%)",
+                    min_value=-100.0,
+                    max_value=100.0,
+                    value=float(
+                        np.clip(defaults["normalized_margin"] * 100, -100, 100)
+                    ),
+                    step=0.5,
+                    key=f"dcf_margin_{code}",
+                    help="예측 기간 말에 수렴할 장기 영업이익률입니다. 기본값은 최근 3년 "
+                    "평균 영업이익률이며, 주식 유형별 가이드는 '정상화 마진' 탭을 참고하세요.",
+                )
+            else:
+                ebit_margin_pct = float(
+                    np.clip(defaults["normalized_margin"] * 100, -100, 100)
+                )
+            first_margin_default = (
+                float(consensus_margin * 100)
+                if pd.notna(consensus_margin)
+                else float(np.clip(defaults["ebit_margin"] * 100, -100, 100))
+            )
+            first_margin_pct = st.number_input(
+                f"{forecast_year}E 영업이익률 (%)",
+                min_value=-100.0,
+                max_value=100.0,
+                value=first_margin_default,
+                step=0.5,
+                key=f"dcf_first_margin_{code}",
+                help="첫 예측연도 마진입니다. 기본 모드에서 이후 마진 정상화의 출발점이 됩니다.",
+            )
+            tax_pct = st.number_input(
+                "유효법인세율 (%)",
+                min_value=0.0,
+                max_value=60.0,
+                value=float(np.clip(defaults["tax_rate"] * 100, 0, 60)),
+                step=0.5,
+                key=f"dcf_tax_{code}",
+            )
+            da_pct = st.number_input(
+                "감가상각비 / 매출 (%)",
+                min_value=0.0,
+                max_value=50.0,
+                value=float(np.clip(defaults["da_pct"] * 100, 0, 50)),
+                step=0.5,
+                key=f"dcf_da_{code}",
+            )
+            capex_pct = st.number_input(
+                "설비투자 / 매출 (%)",
+                min_value=0.0,
+                max_value=50.0,
+                value=float(np.clip(defaults["capex_pct"] * 100, 0, 50)),
+                step=0.5,
+                key=f"dcf_capex_{code}",
+            )
+            nwc_pct = st.number_input(
+                "순운전자본 / 매출 (%)",
+                min_value=-50.0,
+                max_value=50.0,
+                value=float(np.clip(defaults["nwc_pct"] * 100, -50, 50)),
+                step=0.5,
+                key=f"dcf_nwc_{code}",
+            )
+            net_debt_eok = st.number_input(
+                f"순차입금 ({unit_label()})",
+                value=float(defaults["net_debt"] / unit_scale()) if pd.notna(defaults["net_debt"]) else 0.0,
+                step=100.0,
+                key=f"dcf_netdebt_{code}",
+                help="이자부부채 - 현금성자산. 순현금이면 음수로 입력하세요.",
+            )
+            shares_m = st.number_input(
+                "발행주식수 (백만주)",
+                min_value=0.01,
+                value=float(defaults["shares"] / 1e6),
+                step=1.0,
+                format="%.2f",
+                key=f"dcf_shares_{code}",
+            )
+
+        with right:
+            st.markdown("**주요 가정**")
+            if not manual_mode:
+                growth_pct = st.number_input(
+                    f"{forecast_year + 1}년 이후 성장률 (%)",
+                    min_value=-20.0,
+                    max_value=50.0,
+                    value=float(np.clip(defaults["growth"] * 100, -20, 50)),
+                    step=0.5,
+                    key=f"dcf_growth_{code}",
+                    help="첫 예측연도 성장률에서 영구성장률까지 선형으로 감소합니다.",
+                )
+            else:
+                growth_pct = float(np.clip(defaults["growth"] * 100, -20, 50))
+            years = st.number_input(
+                "예측 기간 (년)",
+                min_value=1,
+                max_value=15,
+                value=5,
+                step=1,
+                key=f"dcf_years_{code}",
+            )
+            wacc_pct = st.number_input(
+                "WACC (%)",
+                min_value=1.0,
+                max_value=40.0,
+                value=float(np.clip(defaults["wacc"] * 100, 1, 40)),
+                step=0.1,
+                key=f"dcf_wacc_{code}",
+            )
+            terminal_growth_pct = st.number_input(
+                "영구성장률 (%)",
+                min_value=-5.0,
+                max_value=10.0,
+                value=float(np.clip(defaults["terminal_growth"] * 100, -5, 10)),
+                step=0.1,
+                key=f"dcf_tg_{code}",
+            )
+            st.info(
+                f"참고: 현재 시가총액 {fmt_market_cap(profile.market_cap)}, "
+                f"순차입금 {fmt_eok(defaults['net_debt'])}"
+            )
+
+        consensus_revenue = defaults.get("consensus_revenue", float("nan"))
+        consensus_source = defaults.get("consensus_source", "Naver")
+        if pd.notna(consensus_revenue):
+            st.caption(
+                f"{forecast_year}E {consensus_source} 컨센서스: "
+                f"매출 {fmt_eok(consensus_revenue)} · "
+                f"영업이익률 {fmt_pct(defaults['consensus_margin'])} · "
+                f"{forecast_year + 1}E부터 자동 추정 또는 매뉴얼 입력"
+            )
+            if consensus_source == "Yahoo":
+                st.caption(
+                    "Yahoo 매출·EPS 추정치를 사용하며, 영업이익은 최근 영업이익률로 추정했습니다."
+                )
+        if consensus_mode and len(dcf_consensus_years) > 1:
+            st.caption(
+                "다년도 컨센서스 반영: "
+                + ", ".join(
+                    f"{year}E {dcf_consensus_years[year].get('source', '')}".strip()
+                    for year in sorted(dcf_consensus_years)
+                )
+            )
+
+        base_kwargs = dict(
+            base_revenue=revenue_eok * unit_scale(),
+            ebit_margin=ebit_margin_pct / 100,
+            tax_rate=tax_pct / 100,
+            da_pct=da_pct / 100,
+            capex_pct=capex_pct / 100,
+            nwc_pct=nwc_pct / 100,
+            growth_start=growth_pct / 100,
+            years=int(years),
+            wacc=wacc_pct / 100,
+            terminal_growth=terminal_growth_pct / 100,
+            net_debt=net_debt_eok * unit_scale(),
+            shares=shares_m * 1e6,
+            base_year=defaults["base_year"],
+            first_year_revenue=(
+                first_revenue_eok * unit_scale() if first_revenue_eok > 0 else None
+            ),
+            first_year_ebit=(
+                first_revenue_eok * first_margin_pct / 100 * unit_scale()
+                if first_revenue_eok > 0
+                else None
+            ),
+            normalized_margin=ebit_margin_pct / 100,
+            consensus_revenues=(
+                {
+                    int(year): float(data["revenue"])
+                    for year, data in dcf_consensus_years.items()
+                    if pd.notna(data.get("revenue"))
+                }
+                if consensus_mode
+                else None
+            ),
+            consensus_ebits=(
+                {
+                    int(year): float(data["ebit"])
+                    for year, data in dcf_consensus_years.items()
+                    if pd.notna(data.get("ebit"))
+                }
+                if consensus_mode
+                else None
+            ),
+        )
+
+        # Basic projection is also used to prefill the manual editor.
+        basic_result = None
+        try:
+            basic_result = val.run_dcf(val.DCFInputs(**base_kwargs))
+        except ValueError as exc:
+            if not manual_mode:
+                st.error(str(exc))
+
+        manual_revenue = None
+        manual_ebit = None
+        manual_da = None
+        manual_capex = None
+        manual_nwc = None
+        manual_ready = True
+        if manual_mode:
+            st.subheader("연도별 매뉴얼 입력")
+            st.caption(
+                f"{forecast_year}E는 컨센서스 기준으로 두고, "
+                f"{forecast_year + 1}E부터 매출액·영업이익·감가상각비·설비투자·"
+                "순운전자본을 직접 입력합니다."
+            )
+            manual_years = max(int(years) - 1, 0)
+            if manual_years == 0:
+                st.info(
+                    "예측 기간이 1년이면 첫 예측연도만 계산되어 "
+                    "매뉴얼 입력 대상이 없습니다."
+                )
+                manual_revenue = []
+                manual_ebit = []
+                manual_da = []
+                manual_capex = []
+                manual_nwc = []
+            else:
+                amount_unit = unit_label()
+                revenue_column = f"매출액({amount_unit})"
+                ebit_column = f"영업이익({amount_unit})"
+                da_column = f"감가상각비({amount_unit})"
+                capex_column = f"설비투자({amount_unit})"
+                nwc_column = f"순운전자본({amount_unit})"
+                if basic_result is not None:
+                    default_revenue = (
+                        basic_result.projection["매출액"] / unit_scale()
+                    ).tolist()[1:]
+                    default_ebit = (
+                        basic_result.projection["영업이익"] / unit_scale()
+                    ).tolist()[1:]
+                    default_da = (
+                        basic_result.projection["감가상각비"] / unit_scale()
+                    ).tolist()[1:]
+                    default_capex = (
+                        basic_result.projection["설비투자"] / unit_scale()
+                    ).tolist()[1:]
+                    default_nwc = (
+                        basic_result.projection["순운전자본"] / unit_scale()
+                    ).tolist()[1:]
+                else:
+                    default_revenue = [
+                        first_revenue_eok
+                        * (1 + growth_pct / 100) ** (index + 1)
+                        for index in range(manual_years)
+                    ]
+                    default_ebit = [
+                        value * first_margin_pct / 100
+                        for value in default_revenue
+                    ]
+                    default_da = [
+                        value * da_pct / 100 for value in default_revenue
+                    ]
+                    default_capex = [
+                        value * capex_pct / 100 for value in default_revenue
+                    ]
+                    default_nwc = [
+                        value * nwc_pct / 100 for value in default_revenue
+                    ]
+
+                manual_df = pd.DataFrame(
+                    {
+                        "연도": [
+                            f"{forecast_year + 1 + index}E"
+                            for index in range(manual_years)
+                        ],
+                        revenue_column: default_revenue,
+                        ebit_column: default_ebit,
+                        da_column: default_da,
+                        capex_column: default_capex,
+                        nwc_column: default_nwc,
+                    }
+                )
+                edited = st.data_editor(
+                    manual_df,
+                    hide_index=True,
+                    width="stretch",
+                    num_rows="fixed",
+                    key=f"dcf_manual_{code}_{int(years)}",
+                    column_config={
+                        "연도": st.column_config.TextColumn("연도", disabled=True),
+                        revenue_column: st.column_config.NumberColumn(
+                            revenue_column,
+                            format="%.0f",
+                            min_value=0.0,
+                            step=100.0,
+                        ),
+                        ebit_column: st.column_config.NumberColumn(
+                            ebit_column, format="%.0f", step=100.0
+                        ),
+                        da_column: st.column_config.NumberColumn(
+                            da_column,
+                            format="%.0f",
+                            min_value=0.0,
+                            step=100.0,
+                            help="FCFF에 더해지는 비현금 비용입니다.",
+                        ),
+                        capex_column: st.column_config.NumberColumn(
+                            capex_column,
+                            format="%.0f",
+                            min_value=0.0,
+                            step=100.0,
+                            help="FCFF에서 차감되는 유형·무형자산 투자입니다.",
+                        ),
+                        nwc_column: st.column_config.NumberColumn(
+                            nwc_column,
+                            format="%.0f",
+                            step=100.0,
+                            help="유동자산 − 유동부채. 음수도 입력할 수 있으며, "
+                            "전년 대비 증가분이 FCFF에서 차감됩니다.",
+                        ),
+                    },
+                )
+                st.caption(
+                    "순운전자본 = 유동자산 − 유동부채. 음수도 입력할 수 있으며, "
+                    "전년 대비 증가분이 FCFF에서 차감됩니다."
+                )
+                revenue_values = pd.to_numeric(
+                    edited[revenue_column], errors="coerce"
+                )
+                ebit_values = pd.to_numeric(
+                    edited[ebit_column], errors="coerce"
+                )
+                da_values = pd.to_numeric(edited[da_column], errors="coerce")
+                capex_values = pd.to_numeric(
+                    edited[capex_column], errors="coerce"
+                )
+                nwc_values = pd.to_numeric(edited[nwc_column], errors="coerce")
+                if (
+                    revenue_values.isna().any()
+                    or ebit_values.isna().any()
+                    or da_values.isna().any()
+                    or capex_values.isna().any()
+                    or nwc_values.isna().any()
+                ):
+                    st.error(
+                        "매뉴얼 매출액·영업이익·감가상각비·설비투자·순운전자본을 모두 입력하세요."
+                    )
+                    manual_ready = False
+                else:
+                    manual_revenue = (
+                        revenue_values * unit_scale()
+                    ).tolist()
+                    manual_ebit = (ebit_values * unit_scale()).tolist()
+                    manual_da = (da_values * unit_scale()).tolist()
+                    manual_capex = (capex_values * unit_scale()).tolist()
+                    manual_nwc = (nwc_values * unit_scale()).tolist()
+
+        if not manual_mode:
+            dcf_inputs = val.DCFInputs(**base_kwargs)
+            dcf_result = basic_result
+        elif manual_ready:
+            try:
+                dcf_inputs = val.DCFInputs(
+                    **base_kwargs,
+                    manual_revenue=manual_revenue,
+                    manual_ebit=manual_ebit,
+                    manual_da=manual_da,
+                    manual_capex=manual_capex,
+                    manual_nwc=manual_nwc,
+                )
+                dcf_result = val.run_dcf(dcf_inputs)
+            except ValueError as exc:
+                st.error(str(exc))
+
+        if dcf_result is not None:
+            st.divider()
+            metric_columns = st.columns(5)
+            metric_columns[0].metric("기업가치(EV)", fmt_market_cap(dcf_result.enterprise_value), border=True)
+            metric_columns[1].metric("자기자본가치", fmt_market_cap(dcf_result.equity_value), border=True)
+            metric_columns[2].metric(
+                "적정주가",
+                fmt_price(dcf_result.value_per_share),
+                delta=fmt_pct(val.upside(dcf_result.value_per_share, profile.price), signed=True),
+                border=True,
+            )
+            metric_columns[3].metric("PV(FCFF)", fmt_market_cap(dcf_result.pv_fcff), border=True)
+            metric_columns[4].metric("계속가치 비중", fmt_pct(dcf_result.terminal_share), border=True)
+
+            for warning in dcf_result.warnings:
+                st.warning(warning)
+
+            st.subheader("예측 재무제표")
+            projection = dcf_result.projection.copy()
+            amount_columns = ["매출액", "영업이익", "NOPAT", "감가상각비", "설비투자", "순운전자본", "순운전자본 증가", "FCFF", "현재가치"]
+            for column in amount_columns:
+                projection[column] = projection[column] / unit_scale()
+            formats = {column: "{:,.0f}" for column in amount_columns}
+            formats["할인계수"] = "{:.3f}"
+            formats["매출성장률"] = "{:.1%}"
+            formats["영업이익률"] = "{:.1%}"
+            st.dataframe(
+                projection.style.format(formats),
+                width="stretch",
+                hide_index=True,
+                column_config={
+                    "NOPAT": st.column_config.NumberColumn(
+                        "NOPAT",
+                        help="영업이익 × (1 − 유효법인세율). 세후 영업이익입니다.",
+                    ),
+                    "할인계수": st.column_config.NumberColumn(
+                        "할인계수",
+                        help="1 ÷ (1 + WACC)^t. t년 뒤 현금의 현재가치 환산계수입니다.",
+                    ),
+                    "현재가치": st.column_config.NumberColumn(
+                        "현재가치",
+                        help="FCFF × 할인계수. 연도별 합계가 PV(FCFF)입니다.",
+                    ),
+                    "순운전자본": st.column_config.NumberColumn(
+                        "순운전자본",
+                        help="유동자산 − 유동부채. 전년 대비 증가분이 FCFF에서 차감됩니다.",
+                    ),
+                },
+            )
+            if manual_mode:
+                basis_note = (
+                    f"{forecast_year}E 컨센서스 · "
+                    f"{forecast_year + 1}E부터 매뉴얼 입력"
+                )
+            elif consensus_mode and len(dcf_consensus_years) > 1:
+                last_consensus_year = max(dcf_consensus_years)
+                basis_note = (
+                    f"{forecast_year}E–{last_consensus_year}E 컨센서스 · "
+                    f"{last_consensus_year + 1}E부터 정상화 가정"
+                )
+            elif pd.notna(defaults.get("consensus_revenue", float("nan"))):
+                basis_note = (
+                    f"{forecast_year}E 컨센서스 · "
+                    f"{forecast_year + 1}E부터 정상화 가정"
+                )
+            else:
+                basis_note = (
+                    f"{forecast_year}E 첫 예측연도 · "
+                    f"{forecast_year + 1}E부터 과거 성장률·마진 가정"
+                )
+            st.caption(
+                f"단위: {unit_label()} (할인계수·성장률·마진 제외) · {basis_note}"
+            )
+            st.markdown(
+                """
+**표 읽는 법**
+- **NOPAT** = 영업이익 × (1 − 유효법인세율). 세후 영업이익으로 FCFF 계산의 출발점입니다.
+- **할인계수** = 1 ÷ (1 + WACC)^t. t년 뒤 현금 1원(달러)의 현재가치입니다.
+- **현재가치** = FCFF × 할인계수. 연도별 FCFF를 현재 시점으로 할인한 값이며,
+  합계가 위의 **PV(FCFF)** 입니다.
+- **FCFF** = NOPAT + 감가상각비 − 설비투자 − 순운전자본 증가.
+"""
+            )
+
+            st.subheader(
+                f"민감도 분석 (적정주가, {'달러' if _usd() else '원'})"
+            )
+            wacc_values = [dcf_inputs.wacc + step for step in np.arange(-0.02, 0.0201, 0.005)]
+            growth_values = [dcf_inputs.terminal_growth + step for step in np.arange(-0.01, 0.0101, 0.005)]
+            sensitivity = val.dcf_sensitivity(dcf_inputs, wacc_values, growth_values)
+            sensitivity.columns = [f"{value * 100:.2f}%" for value in sensitivity.columns]
+            sensitivity.index = [f"{value * 100:.2f}%" for value in sensitivity.index]
+            st.dataframe(sensitivity.style.format(price_number_format(), na_rep="-"), width="stretch")
+
+    # ------------------------------------------------------------------
+    # RIM
+    # ------------------------------------------------------------------
+    with tab_rim:
+        st.subheader("RIM — 잔여이익 모델")
+        st.caption("적정주가 = 기초 BPS + PV(잔여이익) + PV(계속가치), 잔여이익 = (ROE - Ke) × 기초 BPS")
+
+        forecast_year = int(defaults["base_year"])
+        rim_consensus_years = defaults.get("consensus_years", {}) or {}
+        rim_mode_options = ["기본 모드 (자동 추정)", "매뉴얼 모드 (ROE 직접 입력)"]
+        if rim_consensus_years:
+            rim_mode_options.insert(0, "컨센서스 모드 (연도별 반영)")
+        rim_mode = st.radio(
+            "RIM 입력 모드",
+            rim_mode_options,
+            horizontal=True,
+            key=f"rim_mode_{code}",
+            help="컨센서스 모드는 연도별 컨센서스 순이익을 반영하고, "
+            "이후 해는 ROE 정상화로 계산합니다. "
+            f"기본 모드는 {forecast_year}E 초기 ROE에서 영구 ROE까지 자동 감속하며, "
+            f"매뉴얼 모드는 {forecast_year + 1}E 이후 ROE를 직접 입력합니다.",
+        )
+        rim_manual_mode = rim_mode.startswith("매뉴얼")
+        rim_consensus_mode = rim_mode.startswith("컨센서스")
+
+        left, right = st.columns(2)
+        with left:
+            st.markdown("**기초 데이터**")
+            book_value_eok = st.number_input(
+                f"기초 자기자본 ({unit_label()})",
+                value=float(defaults["rim_book_value"] / unit_scale())
+                if pd.notna(defaults["rim_book_value"])
+                else 0.0,
+                step=100.0,
+                key=f"rim_equity_{code}",
+                help="기초 자기자본은 직전 회계연도 말 자기자본입니다. "
+                "음수이면 RIM을 계산할 수 없으며, 정상화 자기자본을 직접 입력할 수 있습니다.",
+            )
+            negative_book_value = book_value_eok <= 0
+            if negative_book_value:
+                st.warning(
+                    "기초 자기자본이 0 이하입니다. RIM은 기초 자기자본이 양수일 때만 "
+                    "계산할 수 있습니다. DCF 또는 EV/EBITDA를 사용하거나, "
+                    "정상화 자기자본을 직접 입력하세요."
+                )
+                st.caption(
+                    "자기자본을 양수로 바꾸면 RIM 계산이 다시 활성화됩니다."
+                )
+            shares_m_rim = st.number_input(
+                "발행주식수 (백만주)",
+                min_value=0.01,
+                value=float(defaults["shares"] / 1e6),
+                step=1.0,
+                format="%.2f",
+                key=f"rim_shares_{code}",
+            )
+            roe_basis_label = st.selectbox(
+                "초기 ROE 계산 기준",
+                ["기초자본 기준 (현재)", "평균자본 기준 (네이버 방식)"],
+                key=f"rim_roe_basis_{code}",
+                disabled=negative_book_value,
+                help="기초자본은 직전 회계연도 말 자기자본, 평균자본은 기초·기말 자기자본의 "
+                "평균입니다. 평균자본 기준은 네이버·FnGuide ROE와 유사합니다.",
+            )
+            roe_basis = (
+                "average"
+                if roe_basis_label.startswith("평균")
+                else "beginning"
+            )
+            roe_default = defaults["rim_roe_start"]
+            if roe_basis == "average":
+                average_default = defaults.get(
+                    "rim_roe_start_average", float("nan")
+                )
+                if pd.notna(average_default):
+                    roe_default = average_default
+            roe_start_pct = st.number_input(
+                "초기 ROE (%)",
+                min_value=-50.0,
+                max_value=1000.0,
+                value=float(np.clip(roe_default * 100, -50, 1000)),
+                step=0.5,
+                key=f"rim_roe_{code}_{roe_basis}",
+                disabled=negative_book_value,
+                help="선택한 기준으로 계산한 1년차 ROE입니다. "
+                "기초자본은 직전 연도 말, 평균자본은 기초·기말 평균을 사용합니다.",
+            )
+            st.caption(
+                "평균자본 기준: 순이익 ÷ 기초·기말 자기자본 평균"
+                if roe_basis == "average"
+                else "기초자본 기준: 순이익 ÷ 직전 회계연도 말 자기자본"
+            )
+            roe_terminal_pct = st.number_input(
+                "영구 ROE (%)",
+                min_value=-20.0,
+                max_value=100.0,
+                value=float(np.clip(defaults["roe_terminal"] * 100, -20, 100)),
+                step=0.5,
+                key=f"rim_roe_t_{code}",
+                disabled=negative_book_value,
+                help=(
+                    "기본 모드에서는 초기 ROE에서, 컨센서스 모드에서는 마지막 컨센서스 "
+                    "ROE에서 이 값까지 변합니다."
+                    if not rim_manual_mode
+                    else "매뉴얼 예측 이후 계속가치에 적용되는 ROE입니다."
+                ),
+            )
+            payout_pct = st.number_input(
+                "배당성향 (%)",
+                min_value=0.0,
+                max_value=100.0,
+                value=float(np.clip(defaults["rim_payout"] * 100, 0, 100)),
+                step=1.0,
+                key=f"rim_payout_{code}",
+                disabled=negative_book_value,
+                help="컨센서스 DPS/EPS가 있으면 이를 기본값으로 사용합니다.",
+            )
+
+        with right:
+            st.markdown("**주요 가정**")
+            years_rim = st.number_input(
+                "예측 기간 (년)",
+                min_value=1,
+                max_value=15,
+                value=5,
+                step=1,
+                key=f"rim_years_{code}",
+                disabled=negative_book_value,
+            )
+            ke_pct = st.number_input(
+                "자기자본비용 (%)",
+                min_value=1.0,
+                max_value=40.0,
+                value=float(np.clip(defaults["ke"] * 100, 1, 40)),
+                step=0.1,
+                key=f"rim_ke_{code}",
+                disabled=negative_book_value,
+            )
+            terminal_growth_pct_rim = st.number_input(
+                "영구성장률 (%)",
+                min_value=-5.0,
+                max_value=10.0,
+                value=float(np.clip(defaults["terminal_growth"] * 100, -5, 10)),
+                step=0.1,
+                key=f"rim_tg_{code}",
+                disabled=negative_book_value,
+            )
+            st.info(
+                f"참고: 기초 BPS {fmt_price(defaults['rim_book_value'] / defaults['shares']) if pd.notna(defaults['rim_book_value']) and pd.notna(defaults['shares']) and defaults['shares'] > 0 else '-'} · "
+                f"최근 BPS {fmt_price(bundle.metrics.get('bps', float('nan')))} · "
+                f"배당수익률 {fmt_pct(bundle.metrics.get('dividend_yield', float('nan')))}"
+            )
+
+        consensus_net_income = defaults.get("consensus_net_income", float("nan"))
+        consensus_source = defaults.get("consensus_source", "Naver")
+        if defaults.get("has_consensus_rim", False) and pd.notna(consensus_net_income):
+            st.caption(
+                f"{forecast_year}E {consensus_source} 컨센서스 순이익 "
+                f"{fmt_eok(consensus_net_income)} · "
+                f"기초 자기자본(FY{forecast_year - 1}) {fmt_eok(defaults['rim_book_value'])} "
+                f"→ 초기 ROE({'평균자본' if roe_basis == 'average' else '기초자본'} 기준) "
+                f"{fmt_pct(roe_start_pct / 100)}"
+            )
+            if rim_manual_mode:
+                st.caption(
+                    f"{forecast_year + 1}E부터는 ROE를 매뉴얼로 입력합니다."
+                )
+            naver_roe = _naver_consensus_value(bundle, "ROE", forecast_year)
+            if pd.notna(naver_roe):
+                st.caption(
+                    f"참고: 네이버 컨센서스 ROE는 {naver_roe:.2f}% (평균자본 기준)입니다. "
+                    f"현재 초기 ROE 기준은 "
+                    f"{'평균자본' if roe_basis == 'average' else '기초자본'}이며, "
+                    "기초·기말자본 추정에 따라 값이 다를 수 있습니다."
+                )
+        if rim_consensus_mode and len(rim_consensus_years) > 1 and not negative_book_value:
+            st.caption(
+                "다년도 컨센서스 반영: "
+                + ", ".join(
+                    f"{year}E {rim_consensus_years[year].get('source', '')}".strip()
+                    for year in sorted(rim_consensus_years)
+                )
+            )
+            st.caption(
+                "컨센서스 연도는 순이익으로 ROE를 재계산하고, 마지막 컨센서스 ROE에서 "
+                "영구 ROE로 감속합니다."
+            )
+
+        rim_base_kwargs = dict(
+            book_value=book_value_eok * unit_scale(),
+            shares=shares_m_rim * 1e6,
+            roe_start=roe_start_pct / 100,
+            roe_terminal=roe_terminal_pct / 100,
+            payout_ratio=payout_pct / 100,
+            years=int(years_rim),
+            cost_of_equity=ke_pct / 100,
+            terminal_growth=terminal_growth_pct_rim / 100,
+            base_year=defaults["base_year"],
+            roe_basis=roe_basis,
+            consensus_net_incomes=(
+                {
+                    int(year): float(data["net_income"])
+                    for year, data in rim_consensus_years.items()
+                    if pd.notna(data.get("net_income"))
+                }
+                if rim_consensus_mode
+                else None
+            ),
+            consensus_payout_ratios=(
+                {
+                    int(year): float(data["payout"])
+                    for year, data in rim_consensus_years.items()
+                    if pd.notna(data.get("payout"))
+                }
+                if rim_consensus_mode
+                else None
+            ),
+        )
+
+        rim_basic_result = None
+        if not negative_book_value:
+            try:
+                rim_basic_result = val.run_rim(val.RIMInputs(**rim_base_kwargs))
+            except ValueError as exc:
+                if not rim_manual_mode:
+                    st.error(str(exc))
+
+        manual_roe = None
+        manual_ready = True
+        if rim_manual_mode:
+            st.subheader("연도별 매뉴얼 ROE")
+            st.caption(
+                f"{forecast_year}E ROE는 그대로 두고, "
+                f"{forecast_year + 1}E부터 ROE를 직접 입력합니다."
+            )
+            manual_years_rim = max(int(years_rim) - 1, 0)
+            if manual_years_rim == 0:
+                st.info(
+                    "예측 기간이 1년이면 첫 예측연도만 계산되어 "
+                    "매뉴얼 입력 대상이 없습니다."
+                )
+                manual_roe = []
+            else:
+                if rim_basic_result is not None:
+                    default_roe = (
+                        rim_basic_result.projection["ROE"] * 100
+                    ).tolist()[1:]
+                else:
+                    default_roe = [
+                        roe_start_pct
+                        + (roe_terminal_pct - roe_start_pct)
+                        * (index + 1)
+                        / max(int(years_rim) - 1, 1)
+                        for index in range(manual_years_rim)
+                    ]
+                manual_df = pd.DataFrame(
+                    {
+                        "연도": [
+                            f"{forecast_year + 1 + index}E"
+                            for index in range(manual_years_rim)
+                        ],
+                        "ROE(%)": default_roe,
+                    }
+                )
+                edited = st.data_editor(
+                    manual_df,
+                    hide_index=True,
+                    width="stretch",
+                    num_rows="fixed",
+                    key=f"rim_manual_{code}_{int(years_rim)}",
+                    disabled=negative_book_value,
+                    column_config={
+                        "연도": st.column_config.TextColumn("연도", disabled=True),
+                        "ROE(%)": st.column_config.NumberColumn(
+                            "ROE(%)",
+                            format="%.2f",
+                            min_value=-50.0,
+                            max_value=200.0,
+                            step=0.5,
+                        ),
+                    },
+                )
+                roe_values = pd.to_numeric(
+                    edited["ROE(%)"], errors="coerce"
+                )
+                if roe_values.isna().any():
+                    st.error("매뉴얼 ROE를 모두 입력하세요.")
+                    manual_ready = False
+                else:
+                    manual_roe = (roe_values / 100).tolist()
+
+        if not rim_manual_mode:
+            rim_inputs = val.RIMInputs(**rim_base_kwargs)
+            rim_result = rim_basic_result
+        elif manual_ready and not negative_book_value:
+            try:
+                rim_inputs = val.RIMInputs(
+                    **rim_base_kwargs,
+                    manual_roe=manual_roe,
+                )
+                rim_result = val.run_rim(rim_inputs)
+            except ValueError as exc:
+                st.error(str(exc))
+
+        if rim_result is not None:
+            st.divider()
+            metric_columns = st.columns(5)
+            metric_columns[0].metric("자기자본가치", fmt_market_cap(rim_result.equity_value), border=True)
+            metric_columns[1].metric(
+                "적정주가",
+                fmt_price(rim_result.value_per_share),
+                delta=fmt_pct(val.upside(rim_result.value_per_share, profile.price), signed=True),
+                border=True,
+            )
+            metric_columns[2].metric("PV(잔여이익)", fmt_market_cap(rim_result.pv_residual_income), border=True)
+            metric_columns[3].metric("PV(계속가치)", fmt_eok(rim_result.pv_terminal), border=True)
+            metric_columns[4].metric("계속가치 비중", fmt_pct(rim_result.terminal_share), border=True)
+
+            for warning in rim_result.warnings:
+                st.warning(warning)
+
+            st.subheader("예측 잔여이익")
+            amount_unit = unit_label()
+            price_unit = "달러" if _usd() else "원"
+            price_format = "{:,.2f}" if _usd() else "{:,.0f}"
+            ri_column = f"잔여이익({amount_unit})"
+            pv_column = f"현재가치({amount_unit})"
+            base_bps_column = f"기초 BPS({price_unit})"
+            eps_column = f"EPS({price_unit})"
+            dps_column = f"DPS({price_unit})"
+            end_bps_column = f"기말 BPS({price_unit})"
+            projection = rim_result.projection.copy()
+            projection["잔여이익(RI)"] = projection["잔여이익(RI)"] / unit_scale()
+            projection["현재가치"] = projection["현재가치"] / unit_scale()
+            projection = projection.rename(
+                columns={
+                    "기초 BPS": base_bps_column,
+                    "EPS": eps_column,
+                    "DPS": dps_column,
+                    "기말 BPS": end_bps_column,
+                    "잔여이익(RI)": ri_column,
+                    "현재가치": pv_column,
+                }
+            )
+            st.dataframe(
+                projection.style.format(
+                    {
+                        base_bps_column: price_format,
+                        "ROE": "{:.2%}",
+                        eps_column: price_format,
+                        dps_column: price_format,
+                        ri_column: "{:,.0f}",
+                        "할인계수": "{:.3f}",
+                        pv_column: "{:,.0f}",
+                        end_bps_column: price_format,
+                    }
+                ),
+                width="stretch",
+                hide_index=True,
+            )
+
+            consensus_bps = defaults.get("consensus_bps", float("nan"))
+            if pd.notna(consensus_bps) and not rim_result.projection.empty:
+                source_label = (
+                    "Yahoo 추정 BPS"
+                    if consensus_source == "Yahoo"
+                    else "네이버 컨센서스 BPS"
+                )
+                st.caption(
+                    f"기초 BPS는 FY{int(defaults['base_year']) - 1} 말 장부가치 기준입니다. "
+                    f"{int(defaults['base_year'])}E 기말 BPS 예측 "
+                    f"{fmt_price(rim_result.projection['기말 BPS'].iloc[0])}은 "
+                    f"{source_label} {fmt_price(consensus_bps)}와 비교하세요. "
+                    "컨센서스 BPS는 자체 주식수 기준이라 본 도구와 소폭 다를 수 있습니다."
+                )
+
+            st.subheader(
+                f"민감도 분석 (적정주가, {'달러' if _usd() else '원'})"
+            )
+            ke_values = [rim_inputs.cost_of_equity + step for step in np.arange(-0.02, 0.0201, 0.005)]
+            growth_values_rim = [rim_inputs.terminal_growth + step for step in np.arange(-0.01, 0.0101, 0.005)]
+            sensitivity = val.rim_sensitivity(rim_inputs, ke_values, growth_values_rim)
+            sensitivity.columns = [f"{value * 100:.2f}%" for value in sensitivity.columns]
+            sensitivity.index = [f"{value * 100:.2f}%" for value in sensitivity.index]
+            st.dataframe(sensitivity.style.format(price_number_format(), na_rep="-"), width="stretch")
+
+    # ------------------------------------------------------------------
+    # EV/EBITDA
+    # ------------------------------------------------------------------
+    with tab_ev:
+        st.subheader("EV/EBITDA — 상대가치 평가")
+        st.caption("적정주가 = (EBITDA × 목표배수 - 순차입금) ÷ 발행주식수")
+
+        forecast_year = int(defaults["base_year"])
+        consensus_years = defaults.get("consensus_years", {}) or {}
+        consensus_basis: dict[str, float] = {}
+        for year, data in sorted(consensus_years.items()):
+            revenue = data.get("revenue", float("nan"))
+            ebit = data.get("ebit", float("nan"))
+            if pd.notna(revenue) and pd.notna(ebit):
+                value = ebit + defaults["da_pct"] * revenue
+                if pd.notna(value) and value > 0:
+                    consensus_basis[f"{year}E 컨센서스"] = float(value)
+        basis_options = list(consensus_basis) + [
+            "LTM (최근 4개 분기)",
+            "최근 연간",
+            "3년 평균 (정상화)",
+        ]
+        basis = st.radio(
+            "EBITDA 기준",
+            basis_options,
+            horizontal=True,
+            key=f"ev_basis_{code}",
+            help="컨센서스 EBITDA는 연도별 컨센서스 영업이익 + 추정 감가상각비입니다. "
+            "경기민감 업종은 3년 평균(정상화) EBITDA도 함께 확인하세요.",
+        )
+        if basis in consensus_basis:
+            ebitda_default = consensus_basis[basis]
+        elif basis.startswith("LTM"):
+            ebitda_default = defaults["ebitda_ltm"]
+        elif basis.startswith("최근"):
+            ebitda_default = defaults["ebitda"]
+        else:
+            ebitda_default = defaults["ebitda_3y"]
+
+        left, right = st.columns(2)
+        with left:
+            ebitda_eok = st.number_input(
+                f"EBITDA ({unit_label()})",
+                value=float(ebitda_default / unit_scale()) if pd.notna(ebitda_default) else 0.0,
+                step=100.0,
+                key=f"ev_ebitda_{code}_{basis}",
+                help="EBITDA가 0 이하이면 EV/EBITDA를 계산할 수 없습니다. 정상화 EBITDA를 직접 입력할 수도 있습니다.",
+            )
+            multiple = st.number_input(
+                "목표 EV/EBITDA (배)",
+                min_value=0.1,
+                max_value=50.0,
+                value=float(np.clip(defaults["ev_multiple"], 0.1, 50)),
+                step=0.5,
+                key=f"ev_multiple_{code}",
+            )
+            net_debt_eok_ev = st.number_input(
+                f"순차입금 ({unit_label()})",
+                value=float(defaults["net_debt"] / unit_scale()) if pd.notna(defaults["net_debt"]) else 0.0,
+                step=100.0,
+                key=f"ev_netdebt_{code}",
+            )
+            shares_m_ev = st.number_input(
+                "발행주식수 (백만주)",
+                min_value=0.01,
+                value=float(defaults["shares"] / 1e6),
+                step=1.0,
+                format="%.2f",
+                key=f"ev_shares_{code}",
+            )
+        with right:
+            current_implied = val.implied_ev_ebitda(profile.market_cap, defaults["net_debt"], ebitda_default)
+            st.metric("현재 시장 배수", fmt_multiple(current_implied))
+            st.metric("현재 EV", fmt_market_cap(profile.market_cap + defaults["net_debt"]))
+            st.metric("EBITDA", fmt_eok(ebitda_default))
+            st.caption(
+                "현재 시장 배수는 (시가총액 + 순차입금) ÷ EBITDA로 계산했습니다. "
+                "동종업계 비교는 목표 배수를 직접 조정해 반영하세요."
+            )
+
+        if basis in consensus_basis:
+            selected_year = int(basis.split("E")[0])
+            selected = consensus_years.get(selected_year, {})
+            selected_revenue = selected.get("revenue", float("nan"))
+            selected_ebit = selected.get("ebit", float("nan"))
+            consensus_source = selected.get(
+                "source", defaults.get("consensus_source", "Naver")
+            )
+            estimated_da = defaults["da_pct"] * selected_revenue
+            st.caption(
+                f"{selected_year}E {consensus_source} 컨센서스 EBITDA = "
+                f"영업이익 {fmt_eok(selected_ebit)} + "
+                f"추정 감가상각비 {fmt_eok(estimated_da)} (매출의 {fmt_pct(defaults['da_pct'])}) · "
+                "업황 정점 EBITDA에 높은 배수를 적용하면 과대평가될 수 있습니다."
+            )
+            if consensus_source == "Yahoo":
+                st.caption(
+                    "Yahoo 매출 컨센서스 × 최근 영업이익률로 영업이익을 추정했습니다."
+                )
+
+        if ebitda_eok <= 0:
+            st.warning(
+                "EBITDA가 0 이하이므로 EV/EBITDA를 계산할 수 없습니다. "
+                "다른 모델을 사용하거나 정상화 EBITDA를 직접 입력하세요."
+            )
+        else:
+            try:
+                ev_inputs = val.EVEBITDAInputs(
+                    ebitda=ebitda_eok * unit_scale(),
+                    multiple=multiple,
+                    net_debt=net_debt_eok_ev * unit_scale(),
+                    shares=shares_m_ev * 1e6,
+                )
+                ev_result = val.run_ev_ebitda(ev_inputs)
+            except ValueError as exc:
+                st.error(str(exc))
+
+        if ev_result is not None:
+            st.divider()
+            metric_columns = st.columns(4)
+            metric_columns[0].metric("기업가치(EV)", fmt_market_cap(ev_result.enterprise_value), border=True)
+            metric_columns[1].metric("자기자본가치", fmt_market_cap(ev_result.equity_value), border=True)
+            metric_columns[2].metric(
+                "적정주가",
+                fmt_price(ev_result.value_per_share),
+                delta=fmt_pct(val.upside(ev_result.value_per_share, profile.price), signed=True),
+                border=True,
+            )
+            metric_columns[3].metric("현재가", fmt_price(profile.price), border=True)
+
+            for warning in ev_result.warnings:
+                st.warning(warning)
+
+            st.subheader(
+                f"민감도 분석 (적정주가, {'달러' if _usd() else '원'})"
+            )
+            multiple_values = [ev_inputs.multiple + step for step in np.arange(-2.0, 2.01, 0.5)]
+            multiple_values = [value for value in multiple_values if value > 0]
+            ebitda_values = [ev_inputs.ebitda * factor for factor in (0.8, 0.9, 1.0, 1.1, 1.2)]
+            sensitivity = val.ev_ebitda_sensitivity(ev_inputs, multiple_values, ebitda_values)
+            if _usd():
+                sensitivity.columns = [
+                    f"${value / 1e6:,.1f}M" for value in sensitivity.columns
+                ]
+            else:
+                sensitivity.columns = [
+                    f"{value / 1e8:,.1f}억" for value in sensitivity.columns
+                ]
+            sensitivity.index = [f"{value:.1f}배" for value in sensitivity.index]
+            st.dataframe(sensitivity.style.format(price_number_format(), na_rep="-"), width="stretch")
+
+    # ------------------------------------------------------------------
+    # Scenario analysis (DCF stage 1)
+    # ------------------------------------------------------------------
+    with tab_scenario:
+        st.subheader("시나리오 분석 — Bear / Base / Bull")
+        st.caption(
+            "DCF·RIM·EV/EBITDA를 각각 Bear/Base/Bull로 계산합니다. "
+            "Base는 각 모델 탭의 현재 입력값을 사용합니다."
+        )
+
+        dcf_scenario_results: list[dict[str, object]] = []
+        rim_scenario_results: list[dict[str, object]] = []
+        ev_scenario_results: list[dict[str, object]] = []
+
+        st.markdown("**DCF 시나리오**")
+        if dcf_inputs is None:
+            st.info("DCF 탭에서 유효한 입력값을 먼저 확인하세요.")
+        elif dcf_inputs.manual_revenue is not None:
+            st.warning(
+                "DCF 시나리오는 기본 모드·컨센서스 모드에서 사용할 수 있습니다. "
+                "매뉴얼 모드에서는 연도별 입력을 직접 바꿔 3회 계산하세요."
+            )
+        else:
+            base = dcf_inputs
+            st.caption(
+                f"Base: 성장률 {fmt_pct(base.growth_start)} · "
+                f"정상화 마진 {fmt_pct(base.normalized_margin)} · "
+                f"WACC {fmt_pct(base.wacc)} · 영구성장률 {fmt_pct(base.terminal_growth)}"
+            )
+
+            reset_col, _ = st.columns([1, 4])
+            if reset_col.button(
+                "시나리오 초기화",
+                key=f"dcf_scenario_reset_{code}",
+            ):
+                st.session_state.pop(f"dcf_scenario_{code}", None)
+                st.rerun()
+
+            scenario_defaults = pd.DataFrame(
+                {
+                    "구분": ["Bear", "Base", "Bull"],
+                    "확률(%)": [25.0, 50.0, 25.0],
+                    "성장률 조정(%p)": [-5.0, 0.0, 5.0],
+                    "정상화 마진 조정(%p)": [-3.0, 0.0, 3.0],
+                    "WACC 조정(%p)": [1.0, 0.0, -1.0],
+                    "영구성장률 조정(%p)": [-0.5, 0.0, 0.5],
+                }
+            )
+            edited = st.data_editor(
+                scenario_defaults,
+                hide_index=True,
+                width="stretch",
+                num_rows="fixed",
+                key=f"dcf_scenario_{code}",
+                column_config={
+                    "구분": st.column_config.TextColumn("구분", disabled=True),
+                    "확률(%)": st.column_config.NumberColumn(
+                        "확률(%)",
+                        min_value=0.0,
+                        max_value=100.0,
+                        step=5.0,
+                        format="%.0f",
+                    ),
+                    "성장률 조정(%p)": st.column_config.NumberColumn(
+                        "성장률 조정(%p)",
+                        min_value=-30.0,
+                        max_value=30.0,
+                        step=0.5,
+                        format="%.1f",
+                    ),
+                    "정상화 마진 조정(%p)": st.column_config.NumberColumn(
+                        "정상화 마진 조정(%p)",
+                        min_value=-30.0,
+                        max_value=30.0,
+                        step=0.5,
+                        format="%.1f",
+                    ),
+                    "WACC 조정(%p)": st.column_config.NumberColumn(
+                        "WACC 조정(%p)",
+                        min_value=-10.0,
+                        max_value=10.0,
+                        step=0.25,
+                        format="%.2f",
+                    ),
+                    "영구성장률 조정(%p)": st.column_config.NumberColumn(
+                        "영구성장률 조정(%p)",
+                        min_value=-3.0,
+                        max_value=3.0,
+                        step=0.25,
+                        format="%.2f",
+                    ),
+                },
+            )
+            st.caption(
+                "Base 행의 조정값을 0으로 두면 DCF 탭의 현재 입력값과 같습니다. "
+                "조정값은 퍼센트포인트(%p) 기준입니다."
+            )
+
+            scenario_results: list[dict[str, object]] = []
+            scenario_errors: list[str] = []
+            for _, row in edited.iterrows():
+                name = str(row["구분"])
+                probability = (
+                    float(row["확률(%)"])
+                    if pd.notna(row["확률(%)"])
+                    else 0.0
+                )
+                growth_delta = float(row["성장률 조정(%p)"]) / 100
+                margin_delta = float(row["정상화 마진 조정(%p)"]) / 100
+                wacc_delta = float(row["WACC 조정(%p)"]) / 100
+                terminal_delta = float(row["영구성장률 조정(%p)"]) / 100
+
+                growth = float(base.growth_start + growth_delta)
+                margin = float(
+                    np.clip(base.normalized_margin + margin_delta, -1.0, 1.0)
+                )
+                wacc = float(base.wacc + wacc_delta)
+                terminal_growth = float(
+                    base.terminal_growth + terminal_delta
+                )
+
+                result = None
+                if wacc <= terminal_growth:
+                    scenario_errors.append(
+                        f"{name}: WACC가 영구성장률보다 커야 합니다."
+                    )
+                else:
+                    try:
+                        scenario_input = replace(
+                            base,
+                            growth_start=growth,
+                            normalized_margin=margin,
+                            wacc=wacc,
+                            terminal_growth=terminal_growth,
+                        )
+                        result = val.run_dcf(scenario_input)
+                    except ValueError as exc:
+                        scenario_errors.append(f"{name}: {exc}")
+
+                scenario_results.append(
+                    {
+                        "name": name,
+                        "probability": probability,
+                        "growth": growth,
+                        "margin": margin,
+                        "wacc": wacc,
+                        "terminal_growth": terminal_growth,
+                        "result": result,
+                    }
+                )
+
+            dcf_scenario_results = scenario_results
+            probability_sum = sum(
+                max(0.0, float(item["probability"]))
+                for item in scenario_results
+            )
+            weights = []
+            for item in scenario_results:
+                if probability_sum > 0:
+                    weights.append(max(0.0, float(item["probability"])) / probability_sum)
+                else:
+                    weights.append(1 / len(scenario_results))
+
+            valid_pairs = [
+                (weight, item["result"].value_per_share)
+                for weight, item in zip(weights, scenario_results)
+                if item["result"] is not None
+            ]
+            weighted_price = (
+                sum(weight * price for weight, price in valid_pairs)
+                / sum(weight for weight, _ in valid_pairs)
+                if valid_pairs
+                else float("nan")
+            )
+
+            metric_columns = st.columns(4)
+            for column, item in zip(metric_columns[:3], scenario_results):
+                result = item["result"]
+                column.metric(
+                    str(item["name"]),
+                    fmt_price(result.value_per_share) if result else "-",
+                    delta=(
+                        fmt_pct(
+                            val.upside(result.value_per_share, profile.price),
+                            signed=True,
+                        )
+                        if result
+                        else None
+                    ),
+                    border=True,
+                )
+            metric_columns[3].metric(
+                "확률가중 참고값",
+                fmt_price(weighted_price) if pd.notna(weighted_price) else "-",
+                delta=(
+                    fmt_pct(val.upside(weighted_price, profile.price), signed=True)
+                    if pd.notna(weighted_price)
+                    else None
+                ),
+                border=True,
+            )
+
+            table_rows: list[dict[str, str]] = []
+            for item, weight in zip(scenario_results, weights):
+                result = item["result"]
+                table_rows.append(
+                    {
+                        "시나리오": str(item["name"]),
+                        "확률": f"{float(item['probability']):.0f}%",
+                        "가중치": f"{weight * 100:.0f}%",
+                        "성장률": fmt_pct(float(item["growth"])),
+                        "정상화 마진": fmt_pct(float(item["margin"])),
+                        "WACC": fmt_pct(float(item["wacc"])),
+                        "영구성장률": fmt_pct(float(item["terminal_growth"])),
+                        "적정주가": (
+                            fmt_price(result.value_per_share) if result else "-"
+                        ),
+                        "현재가 대비": (
+                            fmt_pct(
+                                val.upside(result.value_per_share, profile.price),
+                                signed=True,
+                            )
+                            if result
+                            else "-"
+                        ),
+                        "계속가치 비중": (
+                            fmt_pct(result.terminal_share) if result else "-"
+                        ),
+                    }
+                )
+            if pd.notna(weighted_price):
+                table_rows.append(
+                    {
+                        "시나리오": "확률가중 참고값",
+                        "확률": "100%",
+                        "가중치": "100%",
+                        "성장률": "-",
+                        "정상화 마진": "-",
+                        "WACC": "-",
+                        "영구성장률": "-",
+                        "적정주가": fmt_price(weighted_price),
+                        "현재가 대비": fmt_pct(
+                            val.upside(weighted_price, profile.price), signed=True
+                        ),
+                        "계속가치 비중": "-",
+                    }
+                )
+            st.dataframe(
+                pd.DataFrame(table_rows),
+                hide_index=True,
+                width="stretch",
+            )
+
+            chart_items = [
+                (str(item["name"]), item["result"].value_per_share)
+                for item in scenario_results
+                if item["result"] is not None
+            ]
+            if chart_items:
+                colors = {
+                    "Bear": "#ef4444",
+                    "Base": "#3b82f6",
+                    "Bull": "#10b981",
+                }
+                figure = go.Figure(
+                    go.Bar(
+                        x=[price for _, price in chart_items],
+                        y=[name for name, _ in chart_items],
+                        orientation="h",
+                        marker_color=[
+                            colors.get(name, "#6b7280")
+                            for name, _ in chart_items
+                        ],
+                        text=[
+                            fmt_price(price) for _, price in chart_items
+                        ],
+                        textposition="outside",
+                    )
+                )
+                figure.add_vline(
+                    x=profile.price,
+                    line_dash="dash",
+                    line_color="#111827",
+                    annotation_text="현재가",
+                    annotation_position="top",
+                )
+                figure.update_layout(
+                    height=320,
+                    margin=dict(l=10, r=30, t=30, b=10),
+                    xaxis_title=f"적정주가 ({'달러' if _usd() else '원'})",
+                    yaxis=dict(
+                        categoryorder="array",
+                        categoryarray=[name for name, _ in reversed(chart_items)],
+                    ),
+                    showlegend=False,
+                )
+                st.plotly_chart(
+                    figure,
+                    width="stretch",
+                    key=f"dcf_scenario_chart_{code}",
+                )
+
+            for message in scenario_errors:
+                st.warning(message)
+            if probability_sum <= 0:
+                st.caption(
+                    "확률이 모두 0이어서 3개 시나리오를 동일 가중치로 계산했습니다."
+                )
+            elif abs(probability_sum - 100) > 0.5:
+                st.caption(
+                    "확률 합계가 100%가 아니어서 확률가중 값은 정규화해 계산했습니다."
+                )
+            st.caption(
+                "확률은 주관적 입력이며 확률가중 값은 참고용입니다. "
+                "아래에서 RIM·EV/EBITDA 시나리오도 각각 설정할 수 있습니다."
+            )
+
+        st.divider()
+        st.markdown("**RIM 시나리오**")
+        if rim_inputs is None:
+            st.info("RIM 탭에서 유효한 입력값을 먼저 확인하세요.")
+        elif rim_inputs.manual_roe is not None:
+            st.warning(
+                "RIM 시나리오는 기본 모드·컨센서스 모드에서 사용할 수 있습니다. "
+                "매뉴얼 모드에서는 연도별 ROE를 직접 바꿔 3회 계산하세요."
+            )
+        else:
+            base_rim = rim_inputs
+            st.caption(
+                f"Base: 초기 ROE {fmt_pct(base_rim.roe_start)} · "
+                f"영구 ROE {fmt_pct(base_rim.roe_terminal)} · "
+                f"Ke {fmt_pct(base_rim.cost_of_equity)} · "
+                f"영구성장률 {fmt_pct(base_rim.terminal_growth)}"
+            )
+
+            reset_col, _ = st.columns([1, 4])
+            if reset_col.button(
+                "RIM 시나리오 초기화",
+                key=f"rim_scenario_reset_{code}",
+            ):
+                st.session_state.pop(f"rim_scenario_{code}", None)
+                st.rerun()
+
+            rim_defaults = pd.DataFrame(
+                {
+                    "구분": ["Bear", "Base", "Bull"],
+                    "확률(%)": [25.0, 50.0, 25.0],
+                    "초기 ROE 조정(%p)": [-5.0, 0.0, 5.0],
+                    "영구 ROE 조정(%p)": [-2.0, 0.0, 2.0],
+                    "Ke 조정(%p)": [1.0, 0.0, -1.0],
+                    "영구성장률 조정(%p)": [-0.5, 0.0, 0.5],
+                }
+            )
+            rim_edited = st.data_editor(
+                rim_defaults,
+                hide_index=True,
+                width="stretch",
+                num_rows="fixed",
+                key=f"rim_scenario_{code}",
+                column_config={
+                    "구분": st.column_config.TextColumn("구분", disabled=True),
+                    "확률(%)": st.column_config.NumberColumn(
+                        "확률(%)", min_value=0.0, max_value=100.0, step=5.0, format="%.0f"
+                    ),
+                    "초기 ROE 조정(%p)": st.column_config.NumberColumn(
+                        "초기 ROE 조정(%p)", min_value=-30.0, max_value=30.0, step=0.5, format="%.1f"
+                    ),
+                    "영구 ROE 조정(%p)": st.column_config.NumberColumn(
+                        "영구 ROE 조정(%p)", min_value=-20.0, max_value=20.0, step=0.5, format="%.1f"
+                    ),
+                    "Ke 조정(%p)": st.column_config.NumberColumn(
+                        "Ke 조정(%p)", min_value=-10.0, max_value=10.0, step=0.25, format="%.2f"
+                    ),
+                    "영구성장률 조정(%p)": st.column_config.NumberColumn(
+                        "영구성장률 조정(%p)", min_value=-3.0, max_value=3.0, step=0.25, format="%.2f"
+                    ),
+                },
+            )
+
+            rim_results: list[dict[str, object]] = []
+            rim_errors: list[str] = []
+            for _, row in rim_edited.iterrows():
+                name = str(row["구분"])
+                probability = (
+                    float(row["확률(%)"]) if pd.notna(row["확률(%)"]) else 0.0
+                )
+                roe_start = float(
+                    np.clip(
+                        base_rim.roe_start + float(row["초기 ROE 조정(%p)"]) / 100,
+                        -1.0,
+                        10.0,
+                    )
+                )
+                roe_terminal = float(
+                    np.clip(
+                        base_rim.roe_terminal + float(row["영구 ROE 조정(%p)"]) / 100,
+                        -1.0,
+                        10.0,
+                    )
+                )
+                ke = float(base_rim.cost_of_equity + float(row["Ke 조정(%p)"]) / 100)
+                terminal_growth = float(
+                    base_rim.terminal_growth
+                    + float(row["영구성장률 조정(%p)"]) / 100
+                )
+
+                result = None
+                if ke <= terminal_growth:
+                    rim_errors.append(
+                        f"{name}: Ke가 영구성장률보다 커야 합니다."
+                    )
+                else:
+                    try:
+                        result = val.run_rim(
+                            replace(
+                                base_rim,
+                                roe_start=roe_start,
+                                roe_terminal=roe_terminal,
+                                cost_of_equity=ke,
+                                terminal_growth=terminal_growth,
+                            )
+                        )
+                    except ValueError as exc:
+                        rim_errors.append(f"{name}: {exc}")
+
+                rim_results.append(
+                    {
+                        "name": name,
+                        "probability": probability,
+                        "roe_start": roe_start,
+                        "roe_terminal": roe_terminal,
+                        "ke": ke,
+                        "terminal_growth": terminal_growth,
+                        "result": result,
+                    }
+                )
+            rim_scenario_results = rim_results
+
+            rim_probability_sum = sum(
+                max(0.0, float(item["probability"])) for item in rim_results
+            )
+            rim_weights = []
+            for item in rim_results:
+                if rim_probability_sum > 0:
+                    rim_weights.append(
+                        max(0.0, float(item["probability"])) / rim_probability_sum
+                    )
+                else:
+                    rim_weights.append(1 / len(rim_results))
+            rim_valid = [
+                (weight, item["result"].value_per_share)
+                for weight, item in zip(rim_weights, rim_results)
+                if item["result"] is not None
+            ]
+            rim_weighted = (
+                sum(weight * price for weight, price in rim_valid)
+                / sum(weight for weight, _ in rim_valid)
+                if rim_valid
+                else float("nan")
+            )
+
+            rim_metric_columns = st.columns(4)
+            for column, item in zip(rim_metric_columns[:3], rim_results):
+                result = item["result"]
+                column.metric(
+                    str(item["name"]),
+                    fmt_price(result.value_per_share) if result else "-",
+                    delta=(
+                        fmt_pct(
+                            val.upside(result.value_per_share, profile.price),
+                            signed=True,
+                        )
+                        if result
+                        else None
+                    ),
+                    border=True,
+                )
+            rim_metric_columns[3].metric(
+                "확률가중 참고값",
+                fmt_price(rim_weighted) if pd.notna(rim_weighted) else "-",
+                delta=(
+                    fmt_pct(val.upside(rim_weighted, profile.price), signed=True)
+                    if pd.notna(rim_weighted)
+                    else None
+                ),
+                border=True,
+            )
+
+            rim_table_rows: list[dict[str, str]] = []
+            for item, weight in zip(rim_results, rim_weights):
+                result = item["result"]
+                rim_table_rows.append(
+                    {
+                        "시나리오": str(item["name"]),
+                        "확률": f"{float(item['probability']):.0f}%",
+                        "가중치": f"{weight * 100:.0f}%",
+                        "초기 ROE": fmt_pct(float(item["roe_start"])),
+                        "영구 ROE": fmt_pct(float(item["roe_terminal"])),
+                        "Ke": fmt_pct(float(item["ke"])),
+                        "영구성장률": fmt_pct(float(item["terminal_growth"])),
+                        "적정주가": (
+                            fmt_price(result.value_per_share) if result else "-"
+                        ),
+                        "현재가 대비": (
+                            fmt_pct(
+                                val.upside(result.value_per_share, profile.price),
+                                signed=True,
+                            )
+                            if result
+                            else "-"
+                        ),
+                        "계속가치 비중": (
+                            fmt_pct(result.terminal_share) if result else "-"
+                        ),
+                    }
+                )
+            if pd.notna(rim_weighted):
+                rim_table_rows.append(
+                    {
+                        "시나리오": "확률가중 참고값",
+                        "확률": "100%",
+                        "가중치": "100%",
+                        "초기 ROE": "-",
+                        "영구 ROE": "-",
+                        "Ke": "-",
+                        "영구성장률": "-",
+                        "적정주가": fmt_price(rim_weighted),
+                        "현재가 대비": fmt_pct(
+                            val.upside(rim_weighted, profile.price), signed=True
+                        ),
+                        "계속가치 비중": "-",
+                    }
+                )
+            st.dataframe(
+                pd.DataFrame(rim_table_rows),
+                hide_index=True,
+                width="stretch",
+            )
+            render_scenario_chart(
+                [str(item["name"]) for item in rim_results if item["result"]],
+                [
+                    item["result"].value_per_share
+                    for item in rim_results
+                    if item["result"]
+                ],
+                profile.price,
+                f"rim_scenario_chart_{code}",
+            )
+            for message in rim_errors:
+                st.warning(message)
+            st.caption(
+                "RIM 시나리오는 각 모델의 확률을 독립적으로 사용합니다. "
+                "확률가중 값은 참고용입니다."
+            )
+
+        st.divider()
+        st.markdown("**EV/EBITDA 시나리오**")
+        if ev_inputs is None:
+            st.info("EV/EBITDA 탭에서 유효한 입력값을 먼저 확인하세요.")
+        else:
+            base_ev = ev_inputs
+            st.caption(
+                f"Base: EBITDA {fmt_eok(base_ev.ebitda)} · "
+                f"목표배수 {base_ev.multiple:.1f}배"
+            )
+
+            ev_method = st.radio(
+                "EBITDA 조정 기본값",
+                [
+                    "단순 기본값 (±10%)",
+                    "최근 EBITDA 변동성 (±1σ)",
+                    "업종별 사이클 범위",
+                ],
+                horizontal=True,
+                key=f"ev_scenario_method_{code}",
+                help="Bear/Bull의 EBITDA 조정 기본값을 선택합니다. "
+                "선택 후에도 표에서 직접 수정할 수 있습니다.",
+            )
+            if ev_method.startswith("단순"):
+                band = 0.10
+                method_key = "fixed"
+                method_note = "Bear/Bull ±10% 기본값"
+            elif ev_method.startswith("최근"):
+                sigma, changes = ebitda_volatility(bundle)
+                if pd.isna(sigma):
+                    band = 0.10
+                    method_note = (
+                        "EBITDA 이력이 부족해 ±10% 기본값을 사용합니다."
+                    )
+                else:
+                    band = float(np.clip(sigma, 0.05, 0.80))
+                    method_note = (
+                        f"최근 {len(changes) + 1}개년 YoY EBITDA 변동성 "
+                        f"σ {sigma * 100:.1f}% → ±{band * 100:.1f}%"
+                    )
+                    if sigma < 0.05:
+                        method_note += " (최소 5% 적용)"
+                    if sigma > 0.80:
+                        method_note += " (80%로 제한)"
+                method_key = "volatility"
+            else:
+                band, sector_label = ebitda_cycle_default(bundle)
+                method_key = "sector"
+                method_note = f"{sector_label} 사이클 범위"
+            st.caption(
+                method_note + " · 기본값은 표에서 직접 수정할 수 있습니다."
+            )
+
+            reset_col, _ = st.columns([1, 4])
+            if reset_col.button(
+                "EV/EBITDA 시나리오 초기화",
+                key=f"ev_scenario_reset_{code}_{method_key}",
+            ):
+                st.session_state.pop(
+                    f"ev_scenario_{code}_{method_key}", None
+                )
+                st.rerun()
+
+            ev_defaults = pd.DataFrame(
+                {
+                    "구분": ["Bear", "Base", "Bull"],
+                    "확률(%)": [25.0, 50.0, 25.0],
+                    "EBITDA 조정(%)": [-band * 100, 0.0, band * 100],
+                    "목표배수 조정(배)": [-2.0, 0.0, 2.0],
+                }
+            )
+            ev_edited = st.data_editor(
+                ev_defaults,
+                hide_index=True,
+                width="stretch",
+                num_rows="fixed",
+                key=f"ev_scenario_{code}_{method_key}",
+                column_config={
+                    "구분": st.column_config.TextColumn("구분", disabled=True),
+                    "확률(%)": st.column_config.NumberColumn(
+                        "확률(%)", min_value=0.0, max_value=100.0, step=5.0, format="%.0f"
+                    ),
+                    "EBITDA 조정(%)": st.column_config.NumberColumn(
+                        "EBITDA 조정(%)",
+                        min_value=-90.0,
+                        max_value=300.0,
+                        step=1.0,
+                        format="%.1f",
+                        help="입력 범위 -90% ~ +300%. ±50%를 넘으면 경고가 표시됩니다.",
+                    ),
+                    "목표배수 조정(배)": st.column_config.NumberColumn(
+                        "목표배수 조정(배)", min_value=-10.0, max_value=10.0, step=0.5, format="%.1f"
+                    ),
+                },
+            )
+            st.caption(
+                "EBITDA 조정 입력 범위는 -90% ~ +300%입니다. "
+                "±50%를 넘는 값은 경고와 함께 표시됩니다."
+            )
+
+            ev_results: list[dict[str, object]] = []
+            ev_errors: list[str] = []
+            ev_warnings: list[str] = []
+            for _, row in ev_edited.iterrows():
+                name = str(row["구분"])
+                probability = (
+                    float(row["확률(%)"]) if pd.notna(row["확률(%)"]) else 0.0
+                )
+                adjustment = (
+                    float(row["EBITDA 조정(%)"])
+                    if pd.notna(row["EBITDA 조정(%)"])
+                    else 0.0
+                )
+                if abs(adjustment) > 50:
+                    ev_warnings.append(
+                        f"{name}: EBITDA 조정이 ±50%를 넘습니다 "
+                        f"({adjustment:+.1f}%). 결과 해석에 주의하세요."
+                    )
+                ebitda = float(base_ev.ebitda * (1 + adjustment / 100))
+                multiple_adjustment = (
+                    float(row["목표배수 조정(배)"])
+                    if pd.notna(row["목표배수 조정(배)"])
+                    else 0.0
+                )
+                multiple = float(base_ev.multiple + multiple_adjustment)
+                result = None
+                if ebitda <= 0 or multiple <= 0:
+                    ev_errors.append(
+                        f"{name}: EBITDA와 목표배수는 0보다 커야 합니다."
+                    )
+                else:
+                    try:
+                        result = val.run_ev_ebitda(
+                            replace(
+                                base_ev,
+                                ebitda=ebitda,
+                                multiple=multiple,
+                            )
+                        )
+                    except ValueError as exc:
+                        ev_errors.append(f"{name}: {exc}")
+
+                ev_results.append(
+                    {
+                        "name": name,
+                        "probability": probability,
+                        "ebitda": ebitda,
+                        "multiple": multiple,
+                        "result": result,
+                    }
+                )
+            ev_scenario_results = ev_results
+
+            ev_probability_sum = sum(
+                max(0.0, float(item["probability"])) for item in ev_results
+            )
+            ev_weights = []
+            for item in ev_results:
+                if ev_probability_sum > 0:
+                    ev_weights.append(
+                        max(0.0, float(item["probability"])) / ev_probability_sum
+                    )
+                else:
+                    ev_weights.append(1 / len(ev_results))
+            ev_valid = [
+                (weight, item["result"].value_per_share)
+                for weight, item in zip(ev_weights, ev_results)
+                if item["result"] is not None
+            ]
+            ev_weighted = (
+                sum(weight * price for weight, price in ev_valid)
+                / sum(weight for weight, _ in ev_valid)
+                if ev_valid
+                else float("nan")
+            )
+
+            ev_metric_columns = st.columns(4)
+            for column, item in zip(ev_metric_columns[:3], ev_results):
+                result = item["result"]
+                column.metric(
+                    str(item["name"]),
+                    fmt_price(result.value_per_share) if result else "-",
+                    delta=(
+                        fmt_pct(
+                            val.upside(result.value_per_share, profile.price),
+                            signed=True,
+                        )
+                        if result
+                        else None
+                    ),
+                    border=True,
+                )
+            ev_metric_columns[3].metric(
+                "확률가중 참고값",
+                fmt_price(ev_weighted) if pd.notna(ev_weighted) else "-",
+                delta=(
+                    fmt_pct(val.upside(ev_weighted, profile.price), signed=True)
+                    if pd.notna(ev_weighted)
+                    else None
+                ),
+                border=True,
+            )
+
+            ev_table_rows: list[dict[str, str]] = []
+            for item, weight in zip(ev_results, ev_weights):
+                result = item["result"]
+                ev_table_rows.append(
+                    {
+                        "시나리오": str(item["name"]),
+                        "확률": f"{float(item['probability']):.0f}%",
+                        "가중치": f"{weight * 100:.0f}%",
+                        "EBITDA": fmt_eok(float(item["ebitda"])),
+                        "목표배수": f"{float(item['multiple']):.1f}배",
+                        "적정주가": (
+                            fmt_price(result.value_per_share) if result else "-"
+                        ),
+                        "현재가 대비": (
+                            fmt_pct(
+                                val.upside(result.value_per_share, profile.price),
+                                signed=True,
+                            )
+                            if result
+                            else "-"
+                        ),
+                    }
+                )
+            if pd.notna(ev_weighted):
+                ev_table_rows.append(
+                    {
+                        "시나리오": "확률가중 참고값",
+                        "확률": "100%",
+                        "가중치": "100%",
+                        "EBITDA": "-",
+                        "목표배수": "-",
+                        "적정주가": fmt_price(ev_weighted),
+                        "현재가 대비": fmt_pct(
+                            val.upside(ev_weighted, profile.price), signed=True
+                        ),
+                    }
+                )
+            st.dataframe(
+                pd.DataFrame(ev_table_rows),
+                hide_index=True,
+                width="stretch",
+            )
+            render_scenario_chart(
+                [str(item["name"]) for item in ev_results if item["result"]],
+                [
+                    item["result"].value_per_share
+                    for item in ev_results
+                    if item["result"]
+                ],
+                profile.price,
+                f"ev_scenario_chart_{code}",
+            )
+            for message in ev_errors:
+                st.warning(message)
+            for message in ev_warnings:
+                st.warning(message)
+            st.caption(
+                "EV/EBITDA 시나리오는 EBITDA와 목표배수를 각각 조정합니다. "
+                "확률가중 값은 참고용입니다."
+            )
+
+        st.divider()
+        st.markdown("**모델별 시나리오 비교**")
+        if not (dcf_scenario_results or rim_scenario_results or ev_scenario_results):
+            st.info("표시할 시나리오 결과가 없습니다.")
+        else:
+            def _scenario_cell(
+                results: list[dict[str, object]], name: str
+            ) -> str:
+                item = next(
+                    (row for row in results if row["name"] == name), None
+                )
+                if item is None or item["result"] is None:
+                    return "-"
+                return (
+                    f"{fmt_price(item['result'].value_per_share)} "
+                    f"({float(item['probability']):.0f}%)"
+                )
+
+            compare_rows = []
+            for name in ["Bear", "Base", "Bull"]:
+                compare_rows.append(
+                    {
+                        "시나리오": name,
+                        "DCF": _scenario_cell(dcf_scenario_results, name),
+                        "RIM": _scenario_cell(rim_scenario_results, name),
+                        "EV/EBITDA": _scenario_cell(ev_scenario_results, name),
+                    }
+                )
+            st.dataframe(
+                pd.DataFrame(compare_rows),
+                hide_index=True,
+                width="stretch",
+            )
+            st.caption(
+                "각 모델의 시나리오 조정값과 확률은 독립적으로 설정됩니다. "
+                "괄호 안은 해당 모델의 확률입니다."
+            )
+
+    # ------------------------------------------------------------------
+    # Summary
+    # ------------------------------------------------------------------
+    with tab_summary:
+        st.subheader("모델별 적정주가 비교")
+        rows: list[dict[str, object]] = []
+        if dcf_result is not None and dcf_inputs is not None:
+            dcf_assumption = (
+                f"WACC {dcf_inputs.wacc * 100:.1f}% · g {dcf_inputs.terminal_growth * 100:.1f}%"
+            )
+            if dcf_inputs.first_year_revenue is not None:
+                dcf_assumption = (
+                    f"{int(defaults['base_year'])}E "
+                    f"{defaults.get('consensus_source', 'Naver')} 컨센서스 · "
+                    + dcf_assumption
+                )
+            rows.append(
+                {
+                    "모델": "DCF (FCFF)",
+                    "적정주가": dcf_result.value_per_share,
+                    "상승여력": val.upside(dcf_result.value_per_share, profile.price),
+                    "핵심 가정": dcf_assumption,
+                }
+            )
+        if rim_result is not None and rim_inputs is not None:
+            rim_assumption = (
+                f"Ke {rim_inputs.cost_of_equity * 100:.1f}% · "
+                f"영구 ROE {rim_inputs.roe_terminal * 100:.1f}%"
+            )
+            consensus_roe = defaults.get("rim_roe_start", float("nan"))
+            if (
+                defaults.get("has_consensus_rim", False)
+                and pd.notna(consensus_roe)
+                and abs(rim_inputs.roe_start - consensus_roe) <= 0.005
+            ):
+                rim_assumption = (
+                    f"{int(defaults['base_year'])}E "
+                    f"{defaults.get('consensus_source', 'Naver')} 컨센서스 ROE · "
+                    + rim_assumption
+                )
+            if rim_inputs.manual_roe is not None:
+                rim_assumption += " · 매뉴얼 ROE"
+            rows.append(
+                {
+                    "모델": "RIM",
+                    "적정주가": rim_result.value_per_share,
+                    "상승여력": val.upside(rim_result.value_per_share, profile.price),
+                    "핵심 가정": rim_assumption,
+                }
+            )
+        if ev_result is not None and ev_inputs is not None:
+            ev_assumption = f"EBITDA {fmt_eok(ev_inputs.ebitda)} · {ev_inputs.multiple:.1f}배"
+            consensus_ebitda = defaults.get("consensus_ebitda", float("nan"))
+            if (
+                pd.notna(consensus_ebitda)
+                and consensus_ebitda > 0
+                and abs(ev_inputs.ebitda - consensus_ebitda) <= consensus_ebitda * 0.005
+            ):
+                ev_assumption = (
+                    f"{int(defaults['base_year'])}E "
+                    f"{defaults.get('consensus_source', 'Naver')} 컨센서스 · "
+                    + ev_assumption
+                )
+            rows.append(
+                {
+                    "모델": "EV/EBITDA",
+                    "적정주가": ev_result.value_per_share,
+                    "상승여력": val.upside(ev_result.value_per_share, profile.price),
+                    "핵심 가정": ev_assumption,
+                }
+            )
+
+        if not rows:
+            st.info("왼쪽 탭에서 가정을 확인하면 비교 결과가 표시됩니다.")
+        else:
+            summary = pd.DataFrame(rows)
+            display = summary.copy()
+            display["적정주가"] = display["적정주가"].map(lambda value: fmt_price(value))
+            display["상승여력"] = display["상승여력"].map(lambda value: fmt_pct(value, signed=True))
+            st.dataframe(display, width="stretch", hide_index=True)
+
+            values = [float(row["적정주가"]) for row in rows if pd.notna(row["적정주가"])]
+            if values:
+                average = float(np.mean(values))
+                columns = st.columns(3)
+                columns[0].metric("평균 적정주가", fmt_price(average), border=True)
+                columns[1].metric(
+                    "평균 상승여력",
+                    fmt_pct(val.upside(average, profile.price), signed=True),
+                    border=True,
+                )
+                columns[2].metric("현재가", fmt_price(profile.price), border=True)
+                st.caption(
+                    "평균은 각 모델의 가정에 따라 달라지며, 특히 EV/EBITDA 목표 배수의 영향을 크게 받습니다."
+                )
+
+                figure = go.Figure(
+                    go.Bar(
+                        x=[row["모델"] for row in rows],
+                        y=values,
+                        text=[fmt_price(value) for value in values],
+                        textposition="outside",
+                        marker_color=["#2E86DE", "#27AE60", "#F39C12"][: len(rows)],
+                    )
+                )
+                figure.add_hline(
+                    y=profile.price,
+                    line_dash="dash",
+                    line_color="#E74C3C",
+                    annotation_text=f"현재가 {fmt_price(profile.price)}",
+                )
+                figure.update_layout(
+                    height=380,
+                    margin=dict(l=10, r=10, t=30, b=10),
+                    yaxis_title=f"적정주가({'달러' if _usd() else '원'})",
+                    showlegend=False,
+                )
+                st.plotly_chart(figure, width="stretch")
+
+            model_bases: list[str] = []
+            if pd.notna(defaults.get("consensus_revenue", float("nan"))):
+                model_bases.append("DCF(매출·영업이익)")
+            if defaults.get("has_consensus_rim", False):
+                model_bases.append("RIM(순이익·ROE)")
+            if pd.notna(defaults.get("consensus_ebitda", float("nan"))):
+                model_bases.append("EV/EBITDA(EBITDA)")
+            if model_bases:
+                basis_text = (
+                    f"{int(defaults['base_year'])}E "
+                    f"{defaults.get('consensus_source', 'Naver')} 컨센서스를 "
+                    f"기본값으로 사용하는 모델: {', '.join(model_bases)}."
+                )
+            else:
+                basis_text = (
+                    "컨센서스가 없어 세 모델 모두 최근 확정 실적과 LTM EBITDA를 사용합니다."
+                )
+            st.info(
+                f"{basis_text} 모델별 기준이 다르므로 세 가지 결과의 범위를 함께 보세요."
+            )
+
+    st.divider()
+    st.caption(
+        "본 도구는 교육·참고용이며 투자 권유가 아닙니다. "
+        "데이터 오류와 가정에 따라 결과가 크게 달라질 수 있습니다."
+    )
+
+
+# ---------------------------------------------------------------------------
+# Methodology
+# ---------------------------------------------------------------------------
+def render_methodology() -> None:
+    _set_currency("KRW")
+    st.title("🧮 계산기준")
+    st.caption("밸류에이션 계산식, 입력 항목의 의미, 데이터 출처를 정리했습니다.")
+
+    st.markdown(
+        """
+        이 도구는 **확정 실적과** **컨센서스(네이버·FnGuide·Yahoo)** 를 결합해 적정주가를 계산합니다.
+        컨센서스가 있으면 당해년도(예: 2026E) 매출·영업이익·순이익을 기준값으로 사용하고,
+        다음 연도 컨센서스가 있으면 그 값도 연도별로 반영합니다. 컨센서스가 끝난 이후 해는
+        성장률·마진·ROE를 정상 수준으로 감속합니다. DCF는 당해년도를 첫 예측연도로 포함하며,
+        **컨센서스 모드·기본 모드·매뉴얼 모드** 중에서 선택할 수 있습니다.
+        """
+    )
+
+    tabs = st.tabs(
+        [
+            "데이터 출처",
+            "DCF (FCFF)",
+            "정상화 마진",
+            "성장주 밸류에이션",
+            "WACC 기준",
+            "영구성장률 기준",
+            "RIM",
+            "EV/EBITDA",
+            "공통 지표",
+            "가정과 한계",
+        ]
+    )
+
+    # ------------------------------------------------------------------
+    # Data sources
+    # ------------------------------------------------------------------
+    with tabs[0]:
+        st.subheader("데이터 출처와 사용 항목")
+        st.markdown(
+            """
+| 구분 | 출처 | 사용하는 데이터 |
+| --- | --- | --- |
+| 종목·시세 | **FinanceDataReader** (KRX) | 종목코드·종목명·시장, 현재가, 시가총액, 상장주식수 |
+| 주가 | **FinanceDataReader** | 일별 시가·고가·저가·종가·거래량 (최근 5년) |
+| 투자지표 | **네이버 금융 모바일 API** | PER, PBR, EPS, BPS, DPS, 배당수익률, 52주 최고·최저 |
+| 실적·컨센서스 | **네이버 금융 모바일 API** | 연간·분기 매출·영업이익·순이익, EPS·BPS·DPS, 당해년도 컨센서스 |
+| 다년도 컨센서스 | **FnGuide 위즈리포트** (네이버 증권 컨센서스 탭) | 2026E–2028E 매출·영업이익·순이익·EPS·BPS (한국) |
+| 다년도 컨센서스 (미국) | **Yahoo Finance earningsTrend** | `0y`·`+1y` 매출·EPS 추정치 |
+| 동일 업종 PER | **네이버 금융 + Yahoo Finance** | 같은 업종 피어의 PER 중앙값 (한국·미국) |
+| 상세 재무제표 | **Yahoo Finance Fundamentals Timeseries** | 손익계산서, 재무상태표, 현금흐름표, TTM EPS |
+| 미국 종목 목록 | **FinanceDataReader** (S&P500·NASDAQ·NYSE) | 티커, 회사명, 업종 |
+| 미국 시세·지표 | **Yahoo Finance quoteSummary** | 현재가, 시가총액, 발행주식수, EPS/BPS, 52주 최고·최저 |
+"""
+        )
+        st.caption(
+            "모든 화면 값은 조회 시점의 API 응답을 사용하며, 데이터 제공처 사정에 따라 지연·누락될 수 있습니다."
+        )
+
+        st.markdown("**호출 경로**")
+        st.code(
+            """FinanceDataReader
+  fdr.StockListing("KRX")                 # 종목 목록·현재가·시가총액·상장주식수
+  fdr.DataReader(code, start)             # 일별 주가
+
+네이버 금융 모바일 API
+  GET https://m.stock.naver.com/api/stock/{code}/basic
+  GET https://m.stock.naver.com/api/stock/{code}/integration
+  GET https://m.stock.naver.com/api/stock/{code}/finance/annual
+  GET https://m.stock.naver.com/api/stock/{code}/finance/quarter
+
+FnGuide 위즈리포트 (네이버 증권 컨센서스 탭)
+  GET https://navercomp.wisereport.co.kr/v3/company/ajax/c1050001_data.aspx
+      ?flag=2&cmp_cd={code}&finGubun=MAIN&frq=0&sDT={YYYYMMDD}&chartType=svg
+
+Yahoo Finance
+  GET https://query1.finance.yahoo.com/v10/finance/quoteSummary/{symbol}
+      ?modules=price,summaryDetail,defaultKeyStatistics,financialData,earningsTrend
+      &crumb={crumb}                     # 쿠키 + crumb 인증
+  GET https://query1.finance.yahoo.com/v7/finance/quote?symbols={peers}
+  GET https://query1.finance.yahoo.com/ws/fundamentals-timeseries/v1/finance/timeseries/{symbol}
+      ?symbol={symbol}&type=annualTotalRevenue,annualOperatingIncome,...
+      &period1=...&period2=...
+  symbol: KOSPI=005930.KS, KOSDAQ=247540.KQ""",
+            language="text",
+        )
+
+        st.markdown(
+            """
+**단위와 변환**
+- Yahoo Finance 재무제표: **원(KRW)** 단위
+- 네이버 금융 요약: 매출·영업이익·순이익은 **억원**, EPS·BPS·DPS는 **원**, 비율은 **%**
+- 화면 표시: 금액은 `억원` 또는 `조원`, 주가는 `원`, 비율은 `%`
+- 미국 주식: **USD**, 화면 금액은 `$` 및 `백만 달러`, 주가는 `$`로 표시합니다.
+- PER/PBR은 EPS·BPS와 현재가로 재계산합니다. (한국: 네이버, 미국: Yahoo)
+- 동일 업종 PER은 네이버 `industryCompareInfo`(한국) 또는 FDR 업종 분류(미국)에서
+  같은 업종 피어 최대 6개의 PER 중앙값으로 계산합니다.
+
+**다년도 컨센서스**
+- 한국은 당해년도 **네이버 컨센서스**, 2027E–2028E는 **FnGuide 위즈리포트**의
+  매출·영업이익·순이익·EPS를 연도 기준으로 병합합니다. FnGuide가 없으면 Yahoo 추정치를 씁니다.
+- 미국은 Yahoo `earningsTrend`의 `0y`(당해년도)·`+1y`(차년도) 매출·EPS 추정치를 사용합니다.
+- 컨센서스 모드는 컨센서스가 있는 연도는 해당 값을, 이후 연도는 정상화 가정을 사용합니다.
+
+**PER/PBR 추이**
+- 일별 주가 ÷ 보고된 EPS(TTM)·BPS로 계산합니다.
+- 연간 실적은 회계연도 종료 후 **90일**, 분기 실적은 **45일** 뒤에 반영합니다(국내 공시 시차 가정).
+- 최근 구간은 Yahoo의 TTM EPS를 사용합니다.
+
+**미국 주식**
+- 사이드바에서 시장을 **미국**으로 선택하고 티커·회사명으로 검색합니다.
+- 시세·재무제표·PER/EPS는 Yahoo Finance에서 가져옵니다.
+- 컨센서스는 Yahoo의 **매출·EPS 추정치**를 사용하며, 영업이익은 최근 영업이익률로 추정합니다.
+- 화면 금액은 **USD·백만 달러** 기준이며, DCF/RIM/EV에 컨센서스와 매뉴얼 입력을 함께 사용할 수 있습니다.
+"""
+        )
+
+        st.markdown("**바로가기**")
+        link_columns = st.columns(3)
+        with link_columns[0]:
+            st.link_button(
+                "FinanceDataReader",
+                "https://github.com/FinanceData/FinanceDataReader",
+                width="stretch",
+            )
+        with link_columns[1]:
+            st.link_button(
+                "네이버 금융",
+                "https://finance.naver.com/item/main.naver?code=005930",
+                width="stretch",
+            )
+        with link_columns[2]:
+            st.link_button(
+                "Yahoo Finance",
+                "https://finance.yahoo.com/quote/005930.KS",
+                width="stretch",
+            )
+
+    # ------------------------------------------------------------------
+    # DCF
+    # ------------------------------------------------------------------
+    with tabs[1]:
+        st.subheader("DCF (FCFF) — 기업가치 평가")
+        st.markdown(
+            "기업이 창출하는 **잉여현금흐름(FCFF)** 을 WACC로 할인해 기업가치를 구합니다."
+        )
+
+        st.markdown("**1) FCFF**")
+        st.latex(
+            r"\text{FCFF}_t = \text{EBIT}_t(1-\tau) + D_t - \text{CapEx}_t - \Delta\text{NWC}_t"
+        )
+        st.markdown(
+            "- `EBIT`: 영업이익, `τ`: 유효법인세율, `D`: 감가상각비, "
+            "`CapEx`: 설비투자, `ΔNWC`: 순운전자본 증가"
+        )
+
+        st.markdown("**2) 매출·마진 경로**")
+        st.latex(r"\text{Revenue}_{2026} = \text{Revenue}^{cons}_{2026}\quad(\text{첫 예측연도})")
+        st.latex(r"g_t = g_{norm} + (g - g_{norm})\frac{t-2}{N-2}\quad(t=2,\ldots,N)")
+        st.latex(r"\text{Margin}_t = m_{cons} + (m_{norm} - m_{cons})\frac{t-1}{N-1}")
+        st.markdown(
+            """
+            - `t=1`은 첫 예측연도(예: 2026E), `N`은 예측 기간입니다.
+            - 당해년도(2026E)는 **첫 예측연도로 포함**되어 할인됩니다.
+            - 첫 예측연도 매출·영업이익은 **네이버·Yahoo 컨센서스**를 사용하며, 없으면 최근 확정 실적을 씁니다.
+            - **컨센서스 모드**는 연도별 컨센서스가 있는 해(예: 2026E·2027E·2028E)는 해당
+              매출·영업이익을 그대로 사용하고, 컨센서스가 끝난 이후 해는 **마지막 컨센서스
+              마진에서 정상화 마진으로** 감속합니다. 한국 2027E 이후는 **FnGuide**,
+              미국은 **Yahoo** 추정치를 씁니다.
+            - **기본 모드**는 2027E부터 성장률을 `g_norm`에서 영구성장률 `g`까지, 마진을
+              컨센서스 마진에서 정상화 마진까지 선형으로 감속합니다.
+            - **매뉴얼 모드**는 2026E는 컨센서스로 두고, 2027E부터 매출액·영업이익·
+              감가상각비·설비투자·순운전자본을 직접 입력합니다. 이때 성장률·마진 경로는 사용하지 않습니다.
+            - **정상화 영업이익률**의 기본값은 최근 3년 평균 영업이익률이며, 주식 유형별
+              설정 가이드는 **'정상화 마진' 탭**에 정리했습니다.
+            """
+        )
+
+        st.markdown("**3) 기업가치·적정주가**")
+        st.latex(
+            r"\text{EV} = \sum_{t=1}^{N}\frac{\text{FCFF}_t}{(1+\text{WACC})^t} + \frac{\text{FCFF}_N(1+g)}{(\text{WACC}-g)(1+\text{WACC})^N}"
+        )
+        st.latex(r"P = \frac{\text{EV} - \text{Net Debt}}{\text{Shares}}")
+        st.markdown(
+            "- `NOPAT` = 영업이익 × (1 − τ): 세후 영업이익\n"
+            "- `할인계수` = 1 ÷ (1 + WACC)^t: t년 뒤 현금의 현재가치 환산계수\n"
+            "- `현재가치` = FCFF × 할인계수: 합계가 PV(FCFF), 여기에 PV(계속가치)를 더해 EV를 구합니다."
+        )
+
+        st.markdown("**4) 순운전자본(NWC)**")
+        st.latex(r"\text{NWC} = \text{유동자산} - \text{유동부채}")
+        st.markdown(
+            """
+- **유동자산**: 현금, 매출채권, 재고자산 등 1년 내 현금화 가능한 자산
+- **유동부채**: 외상매입금, 단기차입금 등 1년 내 상환해야 하는 부채
+- DCF에서는 **ΔNWC = NWC_t − NWC_{t−1}**를 FCFF에서 차감합니다.
+"""
+        )
+        st.markdown(
+            """
+| 구분 | 의미 | 해석 |
+| --- | --- | --- |
+| 양수 | 유동자산 > 유동부채 | 단기 지급 능력이 양호하고 성장의 기초 체력이 튼튼함 |
+| 음수 | 유동부채 > 유동자산 | 단기 유동성 위험이 있을 수 있음. 대형 유통업체처럼 현금 회전이 매우 빠르면 전략적으로 음수를 유지하기도 함 |
+"""
+        )
+        st.warning(
+            "순운전자본이 무조건 높다고 좋은 것은 아닙니다. 지나치게 높으면 재고자산이나 "
+            "회수되지 않는 매출채권에 자금이 묶여 자산 운영 효율성이 떨어지고 있다는 신호일 수 있습니다."
+        )
+        st.markdown(
+            "- **매뉴얼 모드**에서는 2027E 이후 NWC를 직접 입력할 수 있습니다. 음수도 가능하며, "
+            "전년 대비 증가분이 FCFF에서 차감됩니다.\n"
+            "- 첫 예측연도(2026E)의 NWC는 `순운전자본 / 매출` 비율로 계산합니다."
+        )
+
+        st.markdown("**입력 항목**")
+        st.markdown(
+            """
+| 입력 | 의미 | 기본값 산정 |
+| --- | --- | --- |
+| 기초 매출액 | 최근 확정 연간 매출 | Yahoo 연간 매출 (없으면 네이버) |
+| 2026E 매출액 | 첫 예측연도 매출 | 컨센서스 (한국: 네이버, 미국: Yahoo) |
+| 2026E 영업이익률 | 첫 예측연도 마진 | 컨센서스 영업이익 ÷ 매출 (미국은 최근 마진) |
+| 정상화 영업이익률 | 예측기간 말에 수렴할 마진 (기본 모드) | 최근 3년 평균 영업이익률 (유형별 가이드: '정상화 마진' 탭) |
+| 매뉴얼 입력 | 2027E 이후 연도별 매출액·영업이익·감가상각비·설비투자·순운전자본 | 매뉴얼 모드에서 직접 입력 |
+| 유효법인세율 | 법인세 부담 | 최근 3년 평균, 10–40% 밖이면 22% |
+| 감가상각비 / 매출 | D&A 비율 (기본 모드·첫 예측연도) | 최근 연간 D&A ÷ 매출 |
+| 설비투자 / 매출 | CapEx 비율 (기본 모드·첫 예측연도) | 최근 연간 CapEx ÷ 매출 |
+| 순운전자본 / 매출 | (유동자산−유동부채) ÷ 매출 | 최근 3년 평균, 첫 예측연도 NWC |
+| 순차입금 | 이자부부채 − 현금성자산 | 최근 분기 재무상태표 |
+| 발행주식수 | 상장주식수 | FinanceDataReader |
+| 2027년 이후 성장률 | 정상화 성장률 | FY2021–FY2025 매출 CAGR |
+| 예측 기간 | 명시적 예측 연수 | 5년 |
+| WACC | 가중평균자본비용 | 아래 공식 |
+| 영구성장률 | 계속가치 성장률 | 2% |
+"""
+        )
+        st.latex(
+            r"\text{WACC} = \frac{E}{E+D}K_e + \frac{D}{E+D}K_d(1-\tau)"
+        )
+        st.markdown(
+            "- `Ke`: KOSPI 9.0%, KOSDAQ 11.0% (시장 구분별 기본값)\n"
+            "- `Kd`: 세전 4.5% 가정, `E`: 시가총액, `D`: 이자부부채"
+        )
+
+    # ------------------------------------------------------------------
+    # Normalized operating margin
+    # ------------------------------------------------------------------
+    with tabs[2]:
+        st.subheader("정상화 영업이익률 — Normalized Operating Margin")
+        st.markdown(
+            "정상화 영업이익률은 **예측기간이 끝난 뒤 기업이 장기적으로 유지한다고 보는 "
+            "영업이익률**입니다. DCF에서 마지막 연도의 마진이 어디에 수렴하는지를 결정하며, "
+            "계속가치를 통해 적정주가에 큰 영향을 줍니다."
+        )
+
+        st.markdown("**1) 이 앱의 기본값 결정 방식**")
+        st.latex(
+            r"m_{norm} = \frac{1}{3}\sum_{t=1}^{3}\frac{EBIT_t}{Revenue_t}"
+        )
+        st.markdown(
+            """
+- Yahoo Finance 연간 재무제표의 **최근 3개 회계연도** 영업이익률을 각각 계산해 **산술평균**합니다.
+- 3개 연도가 없으면 있는 연도만 평균하고, Yahoo 데이터가 전혀 없으면 네이버 최근
+  확정 실적의 1개년 마진을 사용합니다.
+- **업종 평균·경기 조정은 하지 않습니다.** 3년 평균도 3년 모두 저점·정점이면 왜곡될 수 있어,
+  DCF 화면에서 직접 수정할 수 있습니다.
+- DCF 화면의 `정상화 영업이익률 (%)` 입력란 기본값입니다.
+"""
+        )
+        st.caption(
+            "예: 삼성전자 2023년 2.54% · 2024년 10.88% · 2025년 13.07% → 3년 평균 8.83%"
+        )
+
+        st.markdown("**2) DCF에서의 역할**")
+        st.latex(
+            r"m_t = m_{\text{2026E}} + (m_{norm} - m_{\text{2026E}})\frac{t-1}{N-1}"
+        )
+        st.caption("기본 모드의 마진 경로입니다. t=1은 2026E, N은 예측 기간입니다.")
+        st.latex(
+            r"m_t = m_K + (m_{norm} - m_K)\frac{t-K}{N-K}\quad(t>K)"
+        )
+        st.caption(
+            "컨센서스 모드의 감속 경로입니다. K는 마지막 컨센서스 연도입니다."
+        )
+        st.markdown(
+            """
+- **기본 모드**: 2026E 컨센서스 마진에서 정상화 마진까지 예측기간(5년) 동안 선형으로 감속합니다.
+- **컨센서스 모드**: 컨센서스가 있는 연도는 FnGuide·Yahoo의 실제 영업이익을 사용하고,
+  **마지막 컨센서스 연도 마진**에서 정상화 마진까지 남은 기간 동안 선형으로 감속합니다.
+- 정상화 마진을 낮게 잡으면 미래 FCFF와 적정주가가 낮아지고, 높게 잡으면 반대입니다.
+"""
+        )
+        st.warning(
+            "3년 평균을 기본값으로 사용하지만, 3년 모두 업황 저점이거나 정점이면 왜곡될 수 있습니다. "
+            "삼성전자는 2023–2025년 평균이 8.83%이고 2026E 컨센서스는 53.2%입니다. "
+            "경기민감주는 5년 평균이나 mid-cycle 마진을 함께 검토하세요."
+        )
+        st.info(
+            "컨센서스 모드는 마지막 컨센서스 마진에서 정상화 마진으로 감속하므로, "
+            "삼성전자 예시는 2028E 59.1% → 2029E 34.0% → 2030E 8.8%처럼 이어집니다. "
+            "그래도 단차가 크면 **매뉴얼 모드**로 연도별 매출·영업이익을 직접 입력하는 편이 안전합니다."
+        )
+
+        st.markdown("**3) 주식 유형별 가이드**")
+        st.markdown(
+            """
+| 유형 | 특징 | 정상화 마진 설정 가이드 | 주의점 |
+| --- | --- | --- | --- |
+| **대형 우량주** | 성숙·안정적 시장 지위, 긴 실적 이력 | 최근 3–5년 평균 또는 중앙값. 최근값과 비슷하면 최근값 사용 | 일회성 이익·비용을 제거하고, 브랜드·규모의 경제가 유지되는지 확인 |
+| **저성장주** | 유틸리티·통신·필수소비재, 수요 정체 | 최근 3–5년 중앙값을 그대로 사용. 마진 확장 가정은 보수적으로 | 규제, 원가 전가 능력, 배당 지속성 확인 |
+| **고성장주** | 소프트웨어·플랫폼·바이오, 초기 적자 가능 | 성숙기 업종 마진의 70–100%로 5–10년 내 수렴. 적자라면 피어 중앙값 참고 | 현재 마진의 영구 유지나 급격한 마진 확장을 가정하지 말 것 |
+| **회생주** | 적자·구조조정·턴어라운드 진행 | 위기 전 3년 평균의 50–80% 또는 피어 중앙값의 70–90% | 회복 시점과 실행 리스크를 보수적으로 반영. 낮은 마진에서 시작 |
+| **자산주** | 지주회사·부동산·리츠·자원 보유 | 임대·운영 마진은 최근 3년 평균. 영업외 자산가치는 별도 평가 | DCF보다 NAV·PBR·배당 모델을 보조로 사용. 영업이익률만으로 판단하지 말 것 |
+| **경기민감주** | 반도체·화학·철강·해운·자동차 | 최근 3–5년 **mid-cycle 평균**(최고·최저 연도 제외) 또는 업종 장기 평균 | 정점·저점 1개년을 그대로 쓰지 말 것. 재고·가동률·CAPEX 사이클 확인 |
+| **금융주** | 은행·보험·증권·카드 | EBIT·EBITDA 개념이 맞지 않아 DCF/EV 대신 **RIM·PBR** 사용 | ROE·ROA·자본비율·대손비용이 핵심. 정상화 마진은 참고하지 않음 |
+"""
+        )
+        st.caption(
+            "대형주라도 반도체·화학처럼 경기민감 업종이면 '경기민감주' 기준을 우선 적용합니다. "
+            "위 가이드는 실무 휴리스틱이며, 같은 유형이라도 기업·산업·시점에 따라 달라집니다."
+        )
+
+        st.markdown("**4) 실무 적용 순서**")
+        st.markdown(
+            """
+1. 최근 3–5년 영업이익률을 확인하고, 일회성 요인(구조조정·소송·자산매각)을 제거합니다.
+2. 기업 유형을 판별해 위 표에서 출발점을 정합니다.
+3. 앱의 기본값(최근 3년 평균)과 비교해 ±2–5%p 범위에서 조정합니다.
+4. DCF 화면의 `정상화 영업이익률 (%)`에 직접 입력합니다.
+5. 값을 2–3%p 바꿔 적정주가 변화를 확인하고, WACC·영구성장률 민감도와 함께 검토합니다.
+"""
+        )
+        st.info(
+            "정상화 마진은 계속가치에 직접 영향을 주므로, 확신이 낮을수록 보수적인(낮은) 마진을 "
+            "적용하고 시나리오별 범위로 결과를 해석하세요."
+        )
+
+    # ------------------------------------------------------------------
+    # Growth stock valuation
+    # ------------------------------------------------------------------
+    with tabs[3]:
+        st.subheader("성장주 밸류에이션 — Growth Stock Valuation")
+        st.markdown(
+            "성장주 밸류에이션의 핵심은 **성장률이 얼마인가**가 아니라, "
+            "**그 성장이 ROIC > WACC로 얼마나 오래 지속되는가**입니다. "
+            "성장은 그 자체로 가치를 만들지 않으며, 성장을 위해 투자한 자본이 "
+            "자본비용보다 많은 수익을 내야 가치가 커집니다."
+        )
+
+        st.markdown("**1) 성장이 가치를 만드는 조건**")
+        st.latex(
+            r"Value = \frac{NOPAT_1 \times (1 - g/ROIC)}{WACC - g}"
+        )
+        st.markdown(
+            """
+- `g`: 성장률
+- `ROIC`: 투하자본이익률
+- `g / ROIC`: 성장을 위해 재투자해야 하는 비율
+
+| 상황 | 성장의 효과 |
+| --- | --- |
+| ROIC > WACC | 성장할수록 가치가 커짐 |
+| ROIC = WACC | 성장해도 가치가 그대로 |
+| ROIC < WACC | 성장할수록 가치가 훼손됨 |
+
+따라서 매출이 빨리 크는 회사보다 **높은 ROIC를 오래 유지할 수 있는 회사**가
+성장주 투자에서 중요합니다.
+"""
+        )
+
+        st.markdown("**2) 성장주 유형별 적합한 모델**")
+        st.markdown(
+            """
+| 유형 | 특징 | 추천 모델 | 주의점 |
+| --- | --- | --- | --- |
+| 초기 하이퍼성장 (SaaS·플랫폼·바이오) | 적자, FCF 마이너스, 매출 성장 중심 | 시나리오 DCF, EV/Sales | EV/EBITDA·PER은 의미 없을 수 있음 |
+| 이익 전환 성장주 | 매출 성장 + 마진 확대 | DCF + forward EV/EBITDA | 마진 확대 경로가 핵심 |
+| 안정 성장 대형주 | 높은 ROIC, 현금흐름 양호 | DCF, RIM, PER | 성숙기 마진·영구성장률 |
+| 경기민감 성장주 (반도체·2차전지) | 업황 사이클과 성장이 혼재 | 정상화 DCF, 3년 평균 EV/EBITDA | 정점 이익을 그대로 쓰면 왜곡 |
+| 금융·자산형 성장주 | 장부가치·ROE 중요 | RIM, PBR | 자기자본 음수 여부 확인 |
+
+이 앱은 **DCF·RIM·EV/EBITDA**를 지원합니다. EV/Sales나 DDM은 없으므로,
+초기 적자 성장주는 DCF 시나리오와 외부 EV/Sales를 병행하는 것이 좋습니다.
+"""
+        )
+
+        st.markdown("**3) DCF로 성장주를 평가하는 방법**")
+        st.markdown(
+            """
+**① 매출 성장 경로**
+- TAM(전체 시장), 침투율, 고객 수, ARPU, 점유율로 하향식·상향식 추정을 합니다.
+- 과거 성장률을 영구 연장하지 않습니다. 경쟁 심화·시장 성숙으로 성장률이 감속하는 경로를 넣습니다.
+- 앱에서는 `2027년 이후 성장률`과 예측 기간을 조정해 감속 경로를 만듭니다.
+
+**② 마진**
+- 현재 마진이 투자 때문에 낮은지, 구조적으로 낮은지 구분합니다.
+- 성장기에는 영업레버리지로 마진이 확대될 수 있지만, 경쟁·인건비·마케팅 비용으로 상쇄될 수 있습니다.
+- 앱의 `정상화 영업이익률`은 기본적으로 최근 3년 평균입니다. 성장주의 현재 마진이 투자 단계라면
+  **성숙기 마진을 직접 입력**해야 합니다.
+
+**③ 재투자**
+- 성장은 공짜가 아닙니다. 설비투자(CapEx), 순운전자본(NWC), R&D·마케팅·인수합병,
+  주식보상비용(SBC)과 희석효과가 함께 증가해야 합니다.
+- 앱의 **매뉴얼 모드**에서 매출액·영업이익·감가상각비·설비투자·순운전자본을 직접 입력하면,
+  "매출만 성장하고 투자는 늘지 않는" 오류를 줄일 수 있습니다.
+
+**④ 계속가치**
+- 영구성장률은 장기 명목 GDP 성장률(대략 2–3%)을 넘지 않게 둡니다.
+- 계속가치 비중이 70–80%를 넘으면 사실상 마지막 연도 가정이 기업가치의 대부분을 결정합니다.
+- 앱의 `계속가치 비중`과 민감도 표를 반드시 확인하세요.
+
+**⑤ WACC**
+- 성장주는 불확실성이 크므로 WACC를 높게 잡습니다. 작은 기업·적자 기업·테마주는 10–15% 이상도 검토합니다.
+- WACC를 낮게 잡으면 성장 프리미엄이 과대 반영됩니다.
+
+**⑥ 시나리오와 역DCF**
+- **Bear/Base/Bull** 세 가지로 성장률·마진·WACC를 바꿔 각각 계산합니다.
+- **역DCF**로 현재 주가가 이미 어떤 성장률·마진을 반영하고 있는지 확인합니다.
+  "이 가격이면 10년간 25% 성장을 가정해야 하는데, 그게 가능한가?"를 묻는 방식입니다.
+"""
+        )
+
+        st.markdown("**4) RIM·EV/EBITDA·PER 보조지표**")
+        st.markdown(
+            """
+**RIM**
+- 성장주는 ROE가 높아도 장부가치가 작으면 RIM 가치가 왜곡될 수 있습니다.
+- 초기 ROE는 **기초자본 기준**과 **평균자본 기준** 중 선택해 비교하세요.
+- 높은 ROE가 영구히 지속된다고 가정하지 말고, 영구 ROE를 성숙 수준으로 낮춰야 합니다.
+- 자기자본이 음수인 기업(AbbVie 등)은 RIM을 계산할 수 없습니다.
+
+**EV/EBITDA**
+- 이익이 양수인 성장주에 유용합니다.
+- 현재 EBITDA가 투자·SBC로 눌려 있으면 **정상화 EBITDA** 또는 forward EBITDA를 사용합니다.
+- 목표 배수는 성장률·마진·위험을 반영해 조정합니다. 단순히 동종 업종 평균을 쓰면 안 됩니다.
+
+**PER·PEG**
+- PEG = PER ÷ EPS 성장률은 간편하지만 **위험·마진·ROIC·성장 지속기간**을 무시합니다.
+- 성장률이 둔화되는 기업에 높은 PEG를 적용하면 과대평가됩니다.
+- PER은 적자·일회성 이익에 취약하므로 DCF와 교차 검증합니다.
+"""
+        )
+
+        st.markdown("**5) 이 앱에서 성장주를 평가하는 순서**")
+        st.markdown(
+            """
+1. **대시보드·세부 재무 정보**에서 매출 성장률, 영업이익률, ROE, FCF, 부채비율을 확인합니다.
+2. **DCF > 매뉴얼 모드**에서 향후 5년 매출·영업이익·D&A·CapEx·NWC를 직접 입력합니다.
+3. `정상화 영업이익률`은 현재 마진이 아니라 **성숙기 마진**으로 조정합니다.
+4. `2027년 이후 성장률`은 높게 시작하되, 예측 기간 안에 감속시키고 영구성장률은 2–3%로 둡니다.
+5. WACC를 성장주 위험에 맞게 높이고, 민감도 표에서 WACC×g 범위를 확인합니다.
+6. RIM은 ROE가 의미 있고 자기자본이 양수일 때만 보조로 사용합니다.
+7. EV/EBITDA는 EBITDA가 양수이고 정상화된 경우에만 사용합니다.
+8. Bear/Base/Bull 시나리오를 각각 계산하고, **계속가치 비중**과 **역DCF**로 시장 기대를 점검합니다.
+"""
+        )
+
+        st.markdown("**6) 성장주 투자에서 자주 하는 실수**")
+        st.markdown(
+            """
+- **성장률 영구 연장**: 경쟁과 시장 성숙을 무시합니다.
+- **현재 마진을 성숙 마진으로 착각**: 투자 단계의 낮은 마진, 또는 일시적 고마진을 그대로 씁니다.
+- **재투자 누락**: 매출은 늘리면서 CapEx·NWC를 늘리지 않습니다.
+- **SBC·희석 무시**: 주식보상비용과 발행주식수 증가를 반영하지 않습니다.
+- **TAM 환상**: 전체 시장이 커도 자사 점유율·단위경제성이 뒷받침되지 않으면 가치가 없습니다.
+- **계속가치 과신**: 마지막 연도 가정이 전체 가치의 대부분을 차지합니다.
+- **멀티플 단순 비교**: 성장률·마진·위험이 다른 기업을 같은 배수로 비교합니다.
+"""
+        )
+
+        st.info(
+            "성장주 밸류에이션은 성장률 × 지속기간 × 마진 × 재투자 효율(ROIC)의 함수입니다. "
+            "성장이 ROIC > WACC를 유지하는지, 그 성장이 언제까지 지속되는지, "
+            "현재 주가가 어떤 성장·마진을 이미 반영하고 있는지를 함께 확인하세요."
+        )
+        st.warning(
+            "높은 성장률과 높은 마진을 동시에 영구히 가정하면 적정주가가 과대평가됩니다. "
+            "Bear/Base/Bull 시나리오와 계속가치 비중을 반드시 확인하세요."
+        )
+        st.caption(
+            "실제 계산은 `밸류에이션 > 시나리오` 탭에서 DCF·RIM·EV/EBITDA "
+            "Bear/Base/Bull로 수행할 수 있습니다."
+        )
+
+    # ------------------------------------------------------------------
+    # WACC reference
+    # ------------------------------------------------------------------
+    with tabs[4]:
+        st.subheader("WACC 기준 — 할인율 참고 범위")
+        st.markdown(
+            "WACC는 DCF의 할인율로, 자기자본비용과 세후 타인자본비용을 "
+            "자본구조 비중으로 가중평균한 값입니다. 아래 범위는 실무 참고치이며, "
+            "실제 값은 기업의 베타·차입금리·자본구조에 따라 달라집니다."
+        )
+
+        st.markdown("**1) 기업 규모·성장 단계별 통상 범위**")
+        st.markdown(
+            """
+| 구분 | 통상 WACC | 주요 특징 |
+| --- | --- | --- |
+| 안정적 상장 대기업 | 7–10% | 현금흐름이 예측 가능하고 신용등급이 높아 자본조달 비용이 낮습니다. |
+| 비상장 중소·중견기업 | 10–13% | 유동성 위험과 규모 위험 프리미엄(Size Risk Premium)이 추가로 반영됩니다. |
+| 초기 스타트업·벤처 | 15% 이상 | 미래 현금흐름의 불확실성과 사업 실패 리스크가 커 높은 요구수익률이 적용됩니다. |
+"""
+        )
+        st.info(
+            "본 도구의 기본 자기자본비용(Ke)은 KOSPI 9.0%, KOSDAQ 11.0%입니다. "
+            "이는 각각 안정적 대기업과 중소·중견기업 범위에 대응하며, 실제 WACC는 "
+            "여기에 타인자본 비중과 세후 차입비용을 가중해 계산됩니다."
+        )
+
+        st.markdown("**2) 주요 산업별 평균 범위 (국내 기준)**")
+        st.markdown(
+            """
+| 산업군 | 통상 WACC 범위 | 주요 특징 |
+| --- | --- | --- |
+| 에너지 / 유틸리티 | 5–7% | 규제 산업으로 현금흐름 예측 가능성이 매우 높습니다. |
+| 금융 서비스 | 5–8% | 규제 환경 및 안정적 수익 구조를 보유합니다. |
+| 전통 제조업 | 6–9% | 설비 기반의 안정적인 현금흐름을 창출합니다. |
+| IT / 기술 / 바이오 | 8–12% 이상 | 높은 성장 잠재력과 동시에 실적 변동성 및 불확실성이 큽니다. |
+"""
+        )
+        st.caption(
+            "위 구간은 국내 실무에서 자주 인용되는 참고 범위이며, "
+            "개별 기업의 실제 WACC와는 차이가 있을 수 있습니다."
+        )
+
+        st.markdown("**3) 실무 산출 기준**")
+        st.markdown("**(1) 자기자본비용 (Re)**")
+        st.latex(r"R_e = R_f + \beta \times ERP")
+        st.markdown(
+            "- `Rf`: 국고채 10년물 금리(무위험수익률)\n"
+            "- `β`: 동종업계 베타\n"
+            "- `ERP`: 시장위험프리미엄(통상 5–7%)"
+        )
+
+        st.markdown("**(2) 세후 타인자본비용**")
+        st.latex(r"R_d(1-T)")
+        st.markdown(
+            "- `Rd`: 기업의 실제 차입금리 또는 회사채 수익률\n"
+            "- `T`: 법인세율(감세 효과 반영)"
+        )
+
+        st.markdown("**(3) 자본구조 비중**")
+        st.markdown(
+            "- 장부가치가 아닌 **자기자본의 시장가치(시가총액)와** **이자부부채** 비율을 가중치로 사용합니다.\n"
+            "- `E`: 자기자본 시장가치, `D`: 이자부부채"
+        )
+        st.latex(
+            r"\text{WACC} = \frac{E}{E+D}R_e + \frac{D}{E+D}R_d(1-T)"
+        )
+
+        st.markdown("**본 도구의 기본값**")
+        st.markdown(
+            """
+| 항목 | 본 도구 | 비고 |
+| --- | --- | --- |
+| 자기자본비용 (Ke) | KOSPI 9.0%, KOSDAQ 11.0% | CAPM을 단순화한 시장별 기본값 |
+| 세전 타인자본비용 (Kd) | 4.5% | 실제 차입금리로 조정 가능 |
+| 자기자본 시장가치 (E) | 시가총액 | FinanceDataReader |
+| 이자부부채 (D) | 최근 분기 이자부부채 | 재무상태표 |
+| 법인세율 (T) | 최근 3년 유효세율 | 10–40% 밖이면 22% |
+"""
+        )
+        st.caption(
+            "본 도구는 Rf·β·ERP를 개별 입력받지 않고 시장 구분별 Ke 기본값을 사용합니다. "
+            "개별 기업의 β·ERP를 반영하려면 DCF 탭에서 WACC를 직접 조정하세요."
+        )
+        st.warning(
+            "WACC를 1%p 조정하면 DCF 적정주가가 크게 달라집니다. "
+            "민감도 분석(WACC × 영구성장률)을 함께 확인하세요."
+        )
+
+    # ------------------------------------------------------------------
+    # Terminal growth reference
+    # ------------------------------------------------------------------
+    with tabs[5]:
+        st.subheader("영구성장률 기준 — Terminal Growth Rate")
+        st.markdown(
+            "영구성장률(g)은 예측 기간 이후 기업이 영구히 성장한다고 가정하는 비율입니다. "
+            "DCF의 계속가치(Terminal Value)에 직접 반영되며, 평가 목적과 산업 특성에 따라 "
+            "실무 기준이 달라집니다."
+        )
+
+        st.markdown("**1) 실무 통상 범위 비교**")
+        st.markdown(
+            """
+| 구분 | 통상 범위 | 적용 근거 및 특징 |
+| --- | --- | --- |
+| 국내 회계법인·감사 목적 | 0–1% | 보수주의 관점에서 미래 불확실성과 가치 과대평가를 방지하기 위해 0% 또는 1%를 가장 보편적으로 사용합니다. |
+| 글로벌 IB·M&A 자문 | 2–3% | 장기 기대 인플레이션(약 2%) 및 명목 GDP 성장률을 반영하며, 해외 평가 사례에서는 2–4%까지도 적용합니다. |
+| 사양 산업·유한 수명 자산 | 0% 이하 | 구조적 쇠퇴기 산업이나 특정 기간 후 종료되는 프로젝트(인프라, 광산 등)는 0% 또는 마이너스 성장률을 적용합니다. |
+"""
+        )
+
+        st.markdown("**2) 실무 설정의 3대 핵심 원칙**")
+        st.markdown(
+            """
+| 원칙 | 설명 |
+| --- | --- |
+| 거시경제 성장률 상한선 | 어떤 기업도 국가 경제 전체보다 영원히 빠르게 성장할 수 없으므로, 장기 명목 GDP 성장률이나 물가상승률을 상한선으로 둡니다. |
+| 할인율(WACC) 하회 필수 | 영구성장모형의 수학적 성립을 위해 반드시 `WACC > g`여야 합니다. 본 도구도 이를 위반하면 계산 오류를 표시합니다. |
+| 민감도 검증 | 분모 `WACC − g`에 직접 영향을 주므로 g가 0.5%p만 변해도 잔존가치가 크게 움직입니다. 단일 수치를 확정한 뒤에도 ±0.5%p 구간의 민감도 분석을 병행하는 것이 표준입니다. |
+"""
+        )
+
+        st.markdown("**3) 계속가치 계산식**")
+        st.latex(
+            r"\text{TV} = \frac{\text{FCFF}_n(1+g)}{\text{WACC}-g}"
+        )
+        st.latex(r"\text{PV(TV)} = \frac{\text{TV}}{(1+\text{WACC})^n}")
+        st.markdown(
+            "- `FCFF_n`: 예측 마지막 연도의 FCFF\n"
+            "- `g`: 영구성장률, `WACC`: 가중평균자본비용\n"
+            "- `g`가 `WACC`에 가까워질수록 계속가치와 적정주가가 급격히 커집니다."
+        )
+
+        st.markdown("**본 도구의 기본값**")
+        st.markdown(
+            """
+| 항목 | 본 도구 | 비고 |
+| --- | --- | --- |
+| 영구성장률 (g) | 2.0% | 글로벌 IB·M&A 자문의 통상 범위에 해당 |
+| DCF 검증 | `WACC > g` 필수 | 위반 시 계산 오류 안내 |
+| 민감도 범위 | g ±1.0%p (0.5%p 간격) | WACC × g 민감도 표 |
+"""
+        )
+        st.info(
+            "국내 감사·세무 목적의 보수적 평가에서는 0–1%를, 글로벌 M&A·IB 자문에서는 2–3%를 "
+            "참고하세요. 사양 산업은 0% 이하도 검토할 수 있습니다. "
+            "기본값 2.0%는 글로벌 기준이며, DCF 탭에서 직접 조정할 수 있습니다."
+        )
+        st.warning(
+            "영구성장률은 계속가치의 분모에 직접 영향을 줍니다. 0.5%p 변화만으로도 적정주가가 "
+            "크게 달라질 수 있으므로 민감도 분석을 함께 확인하세요."
+        )
+
+    # ------------------------------------------------------------------
+    # RIM
+    # ------------------------------------------------------------------
+    with tabs[6]:
+        st.subheader("RIM — 잔여이익 모델")
+        st.markdown(
+            "자기자본의 **장부가치에** 미래 **잔여이익(RI)** 의 현재가치를 더합니다."
+        )
+
+        st.markdown("**1) 잔여이익과 장부가치**")
+        st.latex(r"\text{RI}_t = \text{NI}_t - K_e\,B_{t-1}")
+        st.latex(r"B_t = B_{t-1} + \text{NI}_t(1-\text{payout})")
+        st.markdown(
+            "- `B`: 자기자본 장부가치, `NI`: 당기순이익, `payout`: 배당성향\n"
+            "- **평균자본 기준**을 선택하면 `RI_t = NI_t - K_e × (B_{t-1}+B_t)/2`로 계산합니다."
+        )
+
+        st.markdown("**2) 컨센서스 앵커**")
+        st.latex(
+            r"\text{ROE}_{2026} = \frac{\text{NI}^{cons}_{2026}}{B_{2025}}"
+        )
+        st.caption(
+            "평균자본 기준을 선택하면 분모가 (B_2025 + B_2026) ÷ 2가 됩니다."
+        )
+        st.markdown(
+            "- 기초 자기자본 `B_2025`는 **직전 회계연도 말** 자기자본입니다.\n"
+            "- 초기 ROE 계산 기준은 RIM 화면에서 선택합니다. 기본은 **기초자본 기준**입니다.\n"
+            "- 초기 ROE는 선택한 기준으로 계산하고, 영구 ROE까지 선형 감속합니다.\n"
+            "- 배당성향은 컨센서스 DPS ÷ EPS를 사용합니다.\n"
+            "- **컨센서스 모드**는 연도별 컨센서스 순이익·배당성향이 있는 해는 그 값을 사용하고,\n"
+            "  이후 해는 **마지막 컨센서스 연도 ROE**에서 영구 ROE로 감속합니다.\n"
+            "- **매뉴얼 모드**에서는 2026E ROE는 그대로 두고, 2027E부터 ROE를 직접 입력합니다."
+        )
+        st.latex(
+            r"ROE_t = ROE_K + (ROE_{terminal} - ROE_K)\frac{t-K}{N-K}\quad(t>K)"
+        )
+        st.caption(
+            "컨센서스 모드의 감속 경로입니다. K는 마지막 컨센서스 연도, N은 예측 기간입니다."
+        )
+
+        st.markdown("**ROE 정의와 데이터 제공처의 차이**")
+        st.markdown(
+            "- 초기 ROE 계산 기준은 두 가지이며, RIM 화면에서 선택할 수 있습니다.\n"
+            "  - **기초자본 기준(기본)**: `순이익 ÷ 기초 자기자본(B_{t-1})`\n"
+            "  - **평균자본 기준**: `순이익 ÷ (기초·기말 자기자본 평균)`\n"
+            "- 네이버·FnGuide의 컨센서스 ROE는 **평균자본 기준**으로 계산됩니다.\n"
+            "- SK하이닉스 2026E 예시: 순이익 254.9조, FY2025 자기자본 120.5조\n"
+            "  - 기초자본 기준: 254.9 ÷ 120.5 = **211.5%**\n"
+            "  - 평균자본 기준: 254.9 ÷ 약 236.8조 = **107.6%**\n"
+            "  - 네이버 컨센서스 ROE: **100.59%** (기말자본 추정치 차이로 소폭 다름)\n"
+            "- 기본값은 기초자본 기준이며, 평균자본 기준을 선택하면 잔여이익도 평균자본으로 계산합니다.\n"
+            "- 컨센서스 모드에서는 컨센서스 종료 후 **마지막 컨센서스 연도 ROE**에서 영구 ROE로 감속합니다.\n"
+            "- 기초자본 기준 SK하이닉스 예시: 2026E 211.5% → 2027E 107.3% → 2028E 60.1% → 2029E 36.0% → 2030E 12.0%\n"
+            "- 기초 자기자본이 0 이하인 기업(예: AbbVie)은 RIM을 계산할 수 없습니다. DCF·EV/EBITDA를 사용하세요.\n"
+            "- 초기 ROE 입력란은 1,000%까지 허용하지만, 비정상적으로 높은 값은 일회성 이익·자본 변동을 점검하세요."
+        )
+
+        st.markdown("**3) 자기자본가치·적정주가**")
+        st.latex(
+            r"\text{Equity} = B_0 + \sum_{t=1}^{N}\frac{\text{RI}_t}{(1+K_e)^t} + \frac{\text{TV}}{(1+K_e)^N}"
+        )
+        st.latex(r"\text{TV} = \frac{(\text{ROE}_N - K_e)B_N}{K_e - g}")
+        st.latex(r"P = \frac{\text{Equity}}{\text{Shares}}")
+
+        st.markdown("**입력 항목**")
+        st.markdown(
+            """
+| 입력 | 의미 | 기본값 산정 |
+| --- | --- | --- |
+| 기초 자기자본 | 예측 시작 시점의 장부가치 | 직전 회계연도 말 (없으면 최근 분기) |
+| 초기 ROE 기준 | 기초자본 또는 평균자본 선택 | 기초자본 기준 (현재) |
+| 초기 ROE | 1년차(2026E) 자기자본이익률 | 선택 기준에 따라 컨센서스 순이익 ÷ 자기자본 |
+| 매뉴얼 ROE | 2027E 이후 연도별 ROE | 매뉴얼 모드에서 직접 입력 |
+| 영구 ROE | 예측기간 말·매뉴얼 이후 계속가치 ROE | 최근 ROE의 70%와 Ke+3% 중 작은 값, 최소 Ke |
+| 배당성향 | 순이익 중 배당 비율 | 컨센서스 DPS ÷ EPS (없으면 DPS ÷ EPS) |
+| 자기자본비용 (Ke) | 주주 요구수익률 | KOSPI 9.0%, KOSDAQ 11.0% |
+| 예측 기간 | 명시적 예측 연수 | 5년 |
+| 영구성장률 | 계속가치 성장률 | 2% |
+"""
+        )
+        st.info(
+            "영구 ROE가 자기자본비용과 같아지면 계속가치는 0이 됩니다. "
+            "이는 잔여이익이 영구히 0으로 수렴하는 보수적 가정입니다."
+        )
+
+    # ------------------------------------------------------------------
+    # EV/EBITDA
+    # ------------------------------------------------------------------
+    with tabs[7]:
+        st.subheader("EV/EBITDA — 상대가치 평가")
+        st.markdown("EBITDA에 목표 배수를 적용해 기업가치를 구합니다.")
+
+        st.latex(r"\text{EV} = \text{EBITDA} \times \text{Multiple}")
+        st.latex(r"P = \frac{\text{EV} - \text{Net Debt}}{\text{Shares}}")
+        st.latex(
+            r"\text{Current Multiple} = \frac{\text{Market Cap} + \text{Net Debt}}{\text{EBITDA}}"
+        )
+
+        st.markdown("**컨센서스 EBITDA**")
+        st.latex(
+            r"\text{EBITDA}^{cons} = \text{EBIT}^{cons} + \frac{D}{\text{Revenue}} \times \text{Revenue}^{cons}"
+        )
+        st.markdown(
+            "- 연도별 컨센서스가 있으면 **당해년도와 차년도 컨센서스 EBITDA**를 각각 선택할 수 있습니다.\n"
+            "- 감가상각비는 최근 연간 `D ÷ 매출` 비율을 컨센서스 매출에 적용합니다.\n"
+            "- 미국은 Yahoo 매출 컨센서스에 최근 영업이익률을 적용해 영업이익을 추정합니다.\n"
+            "- 컨센서스가 없는 연도는 LTM·최근 연간·3년 평균 EBITDA를 사용합니다."
+        )
+
+        st.markdown("**EBITDA 기준 선택**")
+        st.markdown(
+            """
+| 기준 | 계산 |
+| --- | --- |
+| 2026E·2027E 컨센서스 | 연도별 컨센서스 영업이익 + 추정 감가상각비 (기본값: 당해년도) |
+| LTM | 최근 4개 분기 EBITDA 합계 |
+| 최근 연간 | 최근 확정 회계연도 EBITDA |
+| 3년 평균 (정상화) | 최근 3개 회계연도 EBITDA 평균 |
+"""
+        )
+
+        st.markdown("**입력 항목**")
+        st.markdown(
+            """
+| 입력 | 의미 | 기본값 |
+| --- | --- | --- |
+| EBITDA | 기준에 따른 EBITDA | 위 기준 참고 |
+| 목표 EV/EBITDA | 적용할 목표 배수 | KOSPI 7.0배, KOSDAQ 9.0배 |
+| 순차입금 | 이자부부채 − 현금성자산 | 최근 분기 재무상태표 |
+| 발행주식수 | 상장주식수 | FinanceDataReader |
+"""
+        )
+
+        st.markdown("**국내 증시 주요 업종별 통상 EV/EBITDA 범위**")
+        st.caption(
+            "국내 증시는 수출 중심 제조업 비중이 높아 미국 증시 대비 전반적인 배수가 낮게 형성되는 경향이 있습니다. "
+            "아래 범위는 참고치이며 업종·시점·기업에 따라 달라집니다."
+        )
+        st.markdown(
+            """
+| 업종 구분 | 통상 EV/EBITDA 범위 | 주요 특징 및 형성 배경 |
+| --- | --- | --- |
+| 전통 제조·철강·화학·정유 | 4–8배 | 대규모 설비투자와 감가상각비가 크고 경기 민감도가 높아 낮은 배수 형성 |
+| 자동차·부품·조선·기계 | 5–9배 | 수주 및 경기 사이클 영향을 크게 받으며, 이익 피크아웃 우려 시 배수 하락 |
+| 통신·유틸리티·유통 | 4–7배 | 현금흐름은 안정적이나 성장이 제한적이고 규제·내수 비중이 높아 저배수 유지 |
+| 반도체·IT 하드웨어·2차전지 | 8–15배 | 업황 사이클과 AI·전방 수요 기대감에 따라 변동폭이 크며, 불황기엔 일시 급등 |
+| 음식료·화장품·필수소비재 | 8–14배 | 안정적 내수 및 해외 수출 모멘텀·브랜드 가치에 따라 프리미엄 부여 |
+| 소프트웨어·인터넷·콘텐츠 | 12–20배+ | 설비투자 부담이 적고 이익 레버리지가 높아 높은 멀티플 형성 |
+| 제약·바이오·헬스케어 | 15–25배+ | R&D 파이프라인과 미래 성장 기대감이 반영되어 전통 산업 대비 고배수 |
+"""
+        )
+        st.info(
+            "은행·증권·보험 등 금융업은 이자 수익과 부채 자체가 영업 수단이므로 "
+            "EV/EBITDA를 적용하지 않고 PBR이나 PER로 평가합니다."
+        )
+
+        st.markdown("**저평가·고평가 판단 기준**")
+        st.markdown("**절대 기준 (원금 회수 기간 관점)**")
+        st.markdown(
+            """
+- **5배 이하**: 기업을 통째로 인수했을 때 영업 현금흐름으로 5년 안에 투자 원금을 회수할 수 있다는 의미로, 통상적인 저평가(가치주) 영역입니다.
+- **6–10배**: 국내 상장사 전반에서 가장 흔하게 관찰되는 적정·보통 수준입니다.
+- **12배 이상**: 미래 이익 성장이 강하게 반영된 고성장주 영역이거나, 일시적 실적 부진으로 분모(EBITDA)가 줄어든 상태일 가능성이 높습니다.
+"""
+        )
+        st.markdown("**상대 기준 (실전 핵심 원칙)**")
+        st.markdown(
+            """
+- **동종 업계(Peer) 평균 대비**: 절대 수치가 10배라도 업종 평균이 18배인 소프트웨어 기업이라면 상대적 저평가로 판단합니다. 반대로 6배라도 업종 평균이 4배인 철강·정유주라면 고평가일 수 있습니다.
+- **과거 3–5년 밴드 비교**: 해당 기업의 최근 3–5년 평균 EV/EBITDA 밴드 하단에 근접해 있고 실적 턴어라운드가 예상될 때 매수 매력도가 높아집니다.
+"""
+        )
+
+        st.markdown("**해석 시 반드시 점검할 함정 3가지**")
+        st.markdown(
+            """
+| 함정 | 점검 포인트 |
+| --- | --- |
+| 사이클 업종의 '저배수 함정' | 반도체·해운·화학 같은 경기민감주는 실적이 정점일 때 분모(EBITDA)가 극대화되어 EV/EBITDA가 3–4배까지 낮아집니다. 가장 싼 시점이 아니라 업황 고점 신호일 수 있습니다. |
+| 유지보수 CAPEX 부담 | EBITDA는 감가상각비를 더해 계산하므로, 매년 노후 설비 교체에 막대한 현금이 빠져나가는 장치산업은 실제 주주에게 남는 FCF가 EBITDA보다 훨씬 적을 수 있습니다. |
+| 순차입금(Net Debt) 증가 여부 | 주가(시가총액)가 떨어져 EV/EBITDA가 낮아진 것이 아니라, 차입금이 급증해 EV가 커진 상태라면 재무 건전성을 별도로 확인해야 합니다. |
+"""
+        )
+
+        st.warning(
+            "본 도구에서 2027E·2028E 등 미래 컨센서스 EBITDA를 선택하면 업황 정점 EBITDA에 "
+            "높은 목표배수가 적용될 수 있습니다. 현재 시장 배수와 3년 평균 EBITDA를 함께 확인하고 "
+            "목표배수를 조정하세요."
+        )
+
+    # ------------------------------------------------------------------
+    # Common metrics
+    # ------------------------------------------------------------------
+    with tabs[8]:
+        st.subheader("공통 지표")
+        st.markdown(
+            """
+| 지표 | 계산식 | 비고 |
+| --- | --- | --- |
+| PER | 현재가 ÷ EPS(TTM) | EPS ≤ 0이면 표시하지 않음 |
+| PBR | 현재가 ÷ BPS | BPS ≤ 0이면 표시하지 않음 |
+| ROE | 당기순이익 ÷ 평균 자기자본 | 최근 2개년 평균 |
+| 부채비율 | (자산총계 − 자본총계) ÷ 자본총계 | % |
+| 배당수익률 | DPS ÷ 현재가 | % |
+| 동일 업종 PER | 같은 업종 피어 PER 중앙값 | 네이버·Yahoo |
+| 52주 최고·최저 | 최근 52주 주가 범위 | 네이버 금융 |
+| PER/PBR 추이 | 일별 주가 ÷ 보고된 EPS·BPS | 연간 90일, 분기 45일 지연 반영 |
+"""
+        )
+
+        st.markdown("**모델 비교**")
+        st.markdown(
+            """
+| 모델 | 핵심 이익 | 할인율 | 계속가치 | 특징 |
+| --- | --- | --- | --- | --- |
+| DCF | FCFF | WACC | Gordon 성장모형 | 장기 현금흐름·가정 민감 |
+| RIM | 잔여이익 | Ke | ROE 지속성 | 장부가치·금융주에 적합 |
+| EV/EBITDA | EBITDA | 없음 | 목표 배수 | 업종 비교·정점 이익 주의 |
+"""
+        )
+
+        st.markdown(
+            """
+**민감도 분석**
+- DCF: WACC × 영구성장률
+- RIM: 자기자본비용 × 영구성장률
+- EV/EBITDA: 목표배수 × EBITDA
+
+민감도 표의 값은 해당 조합에서 다시 계산한 **적정주가입니다**.
+"""
+        )
+
+    # ------------------------------------------------------------------
+    # Assumptions and limitations
+    # ------------------------------------------------------------------
+    with tabs[9]:
+        st.subheader("가정과 한계")
+        st.markdown(
+            """
+- **데이터 시점**: 조회 시점의 공개 API 응답을 사용합니다. 장 마감 후 스냅샷 차이로
+  FinanceDataReader와 네이버의 현재가가 소폭 다를 수 있습니다.
+- **Yahoo 재무제표 누락**: 한국 기업은 일부 계정이 비어 있을 수 있어, 화면의 기본값 입력란에서
+  직접 보정할 수 있습니다.
+- **컨센서스 대체**: 컨센서스가 없거나 비정상 범위(매출 급감·급증, 마진 이상)이면
+  과거 확정 실적과 LTM EBITDA로 자동 대체합니다.
+- **다년도 컨센서스**: 한국 2027E–2028E는 네이버 증권 컨센서스 탭의 **FnGuide 위즈리포트**
+  데이터를 사용하며, 비공식 경로라 응답이 바뀔 수 있습니다. FnGuide가 없으면 Yahoo
+  `0y`·`+1y` 추정치를 쓰고, 이 경우 차년도 영업이익은 최근 마진을 적용해 추정합니다.
+- **동일 업종 PER**: 피어 표본이 1–6개로 적을 수 있고, 적자 기업은 중앙값에서 제외됩니다.
+  업종 분류 기준이 제공처마다 달라 절대 기준으로 사용하지 마세요.
+- **적자 기업**: EPS ≤ 0이면 PER을, EBITDA ≤ 0이면 EV/EBITDA를 계산하지 않습니다.
+  DCF·RIM을 사용하거나 정상화 EBITDA를 직접 입력하세요.
+- **자기자본 음수**: 기초 자기자본이 0 이하인 기업(예: AbbVie)은 RIM을 계산할 수 없습니다.
+  DCF·EV/EBITDA를 사용하거나 정상화 자기자본을 직접 입력하세요.
+- **컨센서스 EBITDA**: 업황 정점의 EBITDA에 높은 목표배수를 적용하면 과대평가될 수 있습니다.
+- **캐시**: 데이터는 약 1시간 캐시됩니다. 최신 값이 필요하면 페이지를 새로고침하세요.
+- **투자 판단**: 본 도구는 교육·참고용이며 투자 권유가 아닙니다. 가정과 데이터 오류에 따라
+  결과가 크게 달라질 수 있습니다.
+"""
+        )
+        st.divider()
+        st.caption(
+            "계산식과 기본값은 `main.py`·`valuation.py`의 구현과 함께 유지됩니다."
+        )
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+def _render_footer() -> None:
+    st.markdown(
+        "<div style='text-align:center; color:#888; padding:2rem 0 1rem;'>"
+        "Programmed by changhoon"
+        "</div>",
+        unsafe_allow_html=True,
+    )
+
+
+def main() -> None:
+    selection = render_sidebar()
+    if selection is None:
+        st.title("Stock Valuation")
+        st.info("왼쪽 사이드바에서 종목명(예: 삼성전자) 또는 종목코드를 검색하고 **조회**를 눌러주세요.")
+        st.markdown(
+            """
+            **제공 기능**
+            - **대시보드**: 현재가, 시가총액, PER/PBR, 주가 추이, 실적·컨센서스
+            - **세부 재무 정보**: 손익계산서, 재무상태표, 현금흐름표, 주요 재무비율
+            - **밸류에이션**: DCF(FCFF), RIM, EV/EBITDA와 민감도 분석
+            - **계산기준**: 모델별 계산식, 입력 항목 설명, 데이터 출처
+            """
+        )
+        _render_footer()
+        return
+
+    page, code, market = selection
+    if page == "계산기준":
+        render_methodology()
+        _render_footer()
+        return
+
+    bundle = get_bundle(code, market)
+    if bundle is None:
+        return
+
+    if page == "대시보드":
+        render_dashboard(bundle)
+    elif page == "세부 재무 정보":
+        render_financials(bundle)
+    elif page == "밸류에이션":
+        render_valuation(bundle)
+    _render_footer()
+
+
+if __name__ == "__main__":
+    main()
