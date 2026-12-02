@@ -212,6 +212,7 @@ def load_bundle(
     shares: float,
     peers: tuple[str, ...] = (),
     industry: str = "",
+    reuters_code: str = "",
 ) -> ds.StockBundle:
     return ds.build_bundle(
         code,
@@ -222,6 +223,7 @@ def load_bundle(
         shares,
         peers=peers,
         industry=industry,
+        reuters_code=reuters_code,
     )
 
 
@@ -1133,6 +1135,7 @@ def get_bundle(code: str, market: str) -> ds.StockBundle | None:
             float(row["Stocks"]) if pd.notna(row["Stocks"]) else 0.0,
             peers=peers,
             industry=industry,
+            reuters_code=str(row.get("ReutersCode", "") or ""),
         )
     except Exception as exc:
         st.error(f"데이터를 불러오는 중 오류가 발생했습니다: {type(exc).__name__} - {exc}")

@@ -23,6 +23,7 @@ import pandas as pd
 import requests
 
 NAVER_API = "https://m.stock.naver.com/api/stock"
+NAVER_US_API = "https://api.stock.naver.com/stock"
 YAHOO_TS = "https://query1.finance.yahoo.com/ws/fundamentals-timeseries/v1/finance/timeseries"
 
 # FinanceDataReader's KRX listing is a dated CSV snapshot published on GitHub.
@@ -280,7 +281,16 @@ def _get_krx_listing_from_cache(max_lookback_days: int = 14) -> pd.DataFrame | N
 
 def _empty_us_listing() -> pd.DataFrame:
     return pd.DataFrame(
-        columns=["Code", "Name", "Market", "Industry", "Close", "Marcap", "Stocks"]
+        columns=[
+            "Code",
+            "Name",
+            "Market",
+            "Industry",
+            "Close",
+            "Marcap",
+            "Stocks",
+            "ReutersCode",
+        ]
     )
 
 
@@ -322,9 +332,10 @@ def _fetch_sp500_listing() -> pd.DataFrame:
     df["Industry"] = df.get("Industry", "").fillna("").astype(str)
     df["Market"] = "US"
     df["Exchange"] = "S&P500"
-    return df[["Symbol", "Name", "Market", "Industry", "Exchange"]].rename(
-        columns={"Symbol": "Code"}
-    )
+    df["ReutersCode"] = ""
+    return df[
+        ["Symbol", "Name", "Market", "Industry", "Exchange", "ReutersCode"]
+    ].rename(columns={"Symbol": "Code"})
 
 
 def _fetch_naver_us_listing(market: str) -> pd.DataFrame:
@@ -369,6 +380,11 @@ def _fetch_naver_us_listing(market: str) -> pd.DataFrame:
             if industries is not None
             else "",
             "Exchange": market,
+            "ReutersCode": (
+                df["reutersCode"].fillna("").astype(str).str.strip()
+                if "reutersCode" in df.columns
+                else ""
+            ),
         }
     )
     return result
@@ -427,15 +443,44 @@ def get_us_listing() -> pd.DataFrame:
             raise last_error
         return _empty_us_listing()
 
-    df = pd.concat(frames, ignore_index=True).drop_duplicates("Code")
+    df = pd.concat(frames, ignore_index=True)
+    if "ReutersCode" not in df.columns:
+        df["ReutersCode"] = ""
+    df["ReutersCode"] = df["ReutersCode"].fillna("").astype(str).str.strip()
     df["Code"] = df["Code"].astype(str).str.upper().str.strip()
+
+    # S&P500 rows come from Wikipedia and have no Reuters code; borrow it from
+    # the matching NASDAQ/NYSE row before dropping duplicates.
+    reuters_map = (
+        df.loc[df["ReutersCode"].ne(""), ["Code", "ReutersCode"]]
+        .drop_duplicates("Code")
+        .set_index("Code")["ReutersCode"]
+    )
+    df = df.drop_duplicates("Code").copy()
+    missing = df["ReutersCode"].eq("")
+    if missing.any() and not reuters_map.empty:
+        df.loc[missing, "ReutersCode"] = (
+            df.loc[missing, "Code"].map(reuters_map).fillna("")
+        )
+
     df["Name"] = df["Name"].astype(str).str.strip()
     df["Industry"] = df.get("Industry", "").fillna("").astype(str)
     df["Close"] = float("nan")
     df["Marcap"] = float("nan")
     df["Stocks"] = float("nan")
     result = (
-        df[["Code", "Name", "Market", "Industry", "Close", "Marcap", "Stocks"]]
+        df[
+            [
+                "Code",
+                "Name",
+                "Market",
+                "Industry",
+                "Close",
+                "Marcap",
+                "Stocks",
+                "ReutersCode",
+            ]
+        ]
         .sort_values("Code")
         .reset_index(drop=True)
     )
@@ -498,6 +543,85 @@ def fetch_naver_metrics(code: str) -> dict[str, float]:
         pass
 
     return metrics
+
+
+def _naver_us_candidates(code: str, reuters_code: str = "") -> list[str]:
+    """Candidate Naver codes for a US ticker.
+
+    Naver uses ``AAPL.O`` for NASDAQ, the plain symbol for most NYSE names and
+    special codes such as ``BRKb`` for share classes.
+    """
+    candidates: list[str] = []
+    if reuters_code:
+        candidates.append(reuters_code.strip())
+    symbol = str(code or "").strip().upper()
+    if symbol:
+        candidates.extend([symbol, f"{symbol}.O", symbol.replace("-", ".")])
+        if "-" in symbol:
+            base, _, share_class = symbol.rpartition("-")
+            candidates.append(f"{base}{share_class.lower()}")
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for candidate in candidates:
+        if candidate and candidate not in seen:
+            seen.add(candidate)
+            ordered.append(candidate)
+    return ordered
+
+
+def fetch_naver_us_metrics(code: str, reuters_code: str = "") -> dict[str, float | str]:
+    """Current US quote metrics from Naver, used when Yahoo quoteSummary fails.
+
+    Yahoo blocks quoteSummary from some cloud IP ranges, which leaves market
+    cap, shares, EPS, BPS and PER/PBR empty. Naver's basic endpoint exposes the
+    same fields and is already used for the US listing, so it is a dependable
+    fallback. Yahoo values still take precedence when available.
+    """
+    for candidate in _naver_us_candidates(code, reuters_code):
+        try:
+            payload = _get_json(f"{NAVER_US_API}/{candidate}/basic", HEADERS)
+        except Exception:
+            continue
+        if not payload or payload.get("closePrice") is None:
+            continue
+        infos = {
+            item.get("code"): item.get("value")
+            for item in payload.get("stockItemTotalInfos") or []
+            if item.get("code")
+        }
+        price = _to_float(payload.get("closePriceRaw") or payload.get("closePrice"))
+        eps = _to_float(infos.get("eps"))
+        bps = _to_float(infos.get("bps"))
+        per = _to_float(infos.get("per"))
+        pbr = _to_float(infos.get("pbr"))
+        # Naver mixes class-share figures for some tickers (e.g. BRK-B inherits
+        # class-A EPS). Drop ratios that cannot be right for the quoted price so
+        # the caller falls back to statement-based calculations.
+        if pd.notna(price) and price > 0 and pd.notna(eps) and eps > 0:
+            ratio = price / eps
+            if ratio < 1 or ratio > 500:
+                eps = float("nan")
+                per = float("nan")
+        if pd.notna(price) and price > 0 and pd.notna(bps) and bps > 0:
+            ratio = price / bps
+            if ratio < 0.1 or ratio > 500:
+                bps = float("nan")
+                pbr = float("nan")
+        return {
+            "name": payload.get("stockNameEng") or payload.get("stockName") or "",
+            "currency": (payload.get("currencyType") or {}).get("code") or "USD",
+            "price": price,
+            "market_cap": _to_float(payload.get("marketValueFullRaw")),
+            "shares": _to_float(payload.get("countOfListedStock")),
+            "eps": eps,
+            "bps": bps,
+            "per": per,
+            "pbr": pbr,
+            "dividend": _to_float(infos.get("dividend")),
+            "high_52w": _to_float(infos.get("highPriceOf52Weeks")),
+            "low_52w": _to_float(infos.get("lowPriceOf52Weeks")),
+        }
+    return {}
 
 
 def fetch_naver_finance(code: str, period: str = "annual") -> tuple[pd.DataFrame, set[str]]:
@@ -935,6 +1059,8 @@ def fetch_yahoo_peer_per(peers: list[str]) -> float:
                     and eps > 0
                     else float("nan")
                 )
+            if per is None or pd.isna(per):
+                per = fetch_naver_us_metrics(peer).get("per", float("nan"))
             return per
         except Exception:
             return float("nan")
@@ -963,6 +1089,7 @@ def build_bundle(
     shares: float,
     peers: tuple[str, ...] = (),
     industry: str = "",
+    reuters_code: str = "",
 ) -> StockBundle:
     """Fetch everything needed by the UI for one stock (KR or US)."""
     is_us = str(market).upper() == "US"
@@ -984,6 +1111,18 @@ def build_bundle(
             annual, quarterly = pd.DataFrame(), pd.DataFrame()
         trailing_eps = fetch_yahoo_trailing_eps(symbol)
         quote = fetch_yahoo_quote(symbol)
+        naver_quote = fetch_naver_us_metrics(symbol, reuters_code)
+        if naver_quote:
+            # Yahoo quoteSummary is blocked from some cloud IPs; keep its values
+            # when present and fill the gaps from Naver.
+            merged = dict(naver_quote)
+            for key, value in quote.items():
+                if value is None:
+                    continue
+                if isinstance(value, float) and pd.isna(value):
+                    continue
+                merged[key] = value
+            quote = merged
 
         if quote.get("price") is not None and pd.notna(quote.get("price")):
             price = float(quote["price"])
