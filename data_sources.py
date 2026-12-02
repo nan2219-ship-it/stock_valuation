@@ -11,6 +11,9 @@ All monetary values returned by this module are in KRW unless noted otherwise.
 
 from __future__ import annotations
 
+from datetime import date, timedelta
+import io
+from pathlib import Path
 import re
 import time
 from dataclasses import dataclass, field
@@ -21,6 +24,36 @@ import requests
 
 NAVER_API = "https://m.stock.naver.com/api/stock"
 YAHOO_TS = "https://query1.finance.yahoo.com/ws/fundamentals-timeseries/v1/finance/timeseries"
+
+# FinanceDataReader's KRX listing is a dated CSV snapshot published on GitHub.
+# The file for the latest trading day is often missing for a few hours, so the
+# app walks back to the most recent published snapshot instead of failing.
+KRX_RESOURCE_URL = (
+    "http://data.krx.co.kr/comm/bldAttendant/executeForResourceBundle.cmd"
+    "?baseName=krx.mdc.i18n.component&key=B128.bld"
+)
+FDR_KRX_CACHE_URL = (
+    "https://raw.githubusercontent.com/FinanceData/fdr_krx_data_cache/"
+    "refs/heads/master/data/listing/krx/{date}.csv"
+)
+KRX_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36"
+    ),
+    "Referer": "https://data.krx.co.kr/contents/MDC/MDI/outerLoader/index.cmd",
+}
+
+# US listings: S&P500 comes from Wikipedia, NASDAQ/NYSE from Naver. Both can
+# fail or hang independently, so each market is fetched with its own timeout
+# and a bundled snapshot fills in whatever could not be loaded.
+US_MARKETS = ("S&P500", "NASDAQ", "NYSE")
+US_SNAPSHOT = "us_listing.csv"
+WIKI_SP500_URL = "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies"
+NAVER_US_LISTING_URL = (
+    "https://api.stock.naver.com/stock/exchange/{exchange}/marketValue"
+)
+NAVER_US_EXCHANGE = {"NASDAQ": "NASDAQ", "NYSE": "NYSE"}
 
 TIMEOUT = 25
 HEADERS = {
@@ -152,12 +185,23 @@ def _get_json(url: str, headers: dict[str, str] | None = None) -> dict:
 # ---------------------------------------------------------------------------
 # KRX listing / search
 # ---------------------------------------------------------------------------
-def get_krx_listing() -> pd.DataFrame:
-    """Return a cleaned KRX stock list (KOSPI + KOSDAQ + KONEX)."""
-    df = fdr.StockListing("KRX")
+_DATA_DIR = Path(__file__).resolve().parent / "data"
+
+
+def _load_snapshot(filename: str) -> pd.DataFrame | None:
+    """Load a bundled listing snapshot used when the live endpoint fails."""
+    path = _DATA_DIR / filename
+    if not path.exists():
+        return None
+    try:
+        return pd.read_csv(path, dtype={"Code": str})
+    except Exception:
+        return None
+
+
+def _clean_krx_listing(df: pd.DataFrame | None) -> pd.DataFrame:
     if df is None or df.empty:
         return pd.DataFrame(columns=["Code", "Name", "Market", "Close", "Marcap", "Stocks"])
-
     df = df.copy()
     df["Code"] = df["Code"].astype(str).str.zfill(6)
     for column in ("Close", "Marcap", "Stocks"):
@@ -168,36 +212,220 @@ def get_krx_listing() -> pd.DataFrame:
     return df.sort_values("Marcap", ascending=False).reset_index(drop=True)
 
 
+def get_krx_listing() -> pd.DataFrame:
+    """Return a cleaned KRX stock list (KOSPI + KOSDAQ + KONEX).
+
+    ``fdr.StockListing("KRX")`` reads a dated CSV snapshot from GitHub for the
+    latest trading day. That snapshot is published with a delay, so the current
+    day often returns 404 while the exchange itself still responds. When the
+    live call fails, walk back day by day to the newest published snapshot,
+    then fall back to the bundled CSV so the app can always start.
+    """
+    last_error: Exception | None = None
+    try:
+        df = fdr.StockListing("KRX")
+        if df is not None and not df.empty:
+            return _clean_krx_listing(df)
+    except Exception as exc:
+        last_error = exc
+
+    cached = _get_krx_listing_from_cache()
+    if cached is not None and not cached.empty:
+        return _clean_krx_listing(cached)
+
+    snapshot = _load_snapshot("krx_listing.csv")
+    if snapshot is not None and not snapshot.empty:
+        return _clean_krx_listing(snapshot)
+
+    if last_error is not None:
+        raise last_error
+    return _clean_krx_listing(None)
+
+
+def _krx_reference_date() -> date:
+    """Return the latest trading date reported by KRX (today on failure)."""
+    try:
+        response = requests.get(KRX_RESOURCE_URL, headers=KRX_HEADERS, timeout=TIMEOUT)
+        response.raise_for_status()
+        raw = response.json()["result"]["output"][0]["max_work_dt"]
+        return date(int(raw[:4]), int(raw[4:6]), int(raw[6:8]))
+    except Exception:
+        return date.today()
+
+
+def _get_krx_listing_from_cache(max_lookback_days: int = 14) -> pd.DataFrame | None:
+    """Fetch the newest published KRX snapshot, walking back up to N days."""
+    reference = _krx_reference_date()
+    for offset in range(max_lookback_days + 1):
+        day = reference - timedelta(days=offset)
+        url = FDR_KRX_CACHE_URL.format(date=day.isoformat())
+        try:
+            response = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
+        except Exception:
+            continue
+        if response.status_code != 200 or not response.content:
+            continue
+        try:
+            df = pd.read_csv(
+                io.StringIO(response.text),
+                index_col=0,
+                dtype={"Code": str, "Dept": str, "ChangeCode": str, "MarketId": str},
+            )
+        except Exception:
+            continue
+        if not df.empty:
+            return df
+    return None
+
+
+def _empty_us_listing() -> pd.DataFrame:
+    return pd.DataFrame(
+        columns=["Code", "Name", "Market", "Industry", "Close", "Marcap", "Stocks"]
+    )
+
+
+def _normalize_us_code(values: pd.Series) -> pd.Series:
+    """Map Wikipedia/Naver tickers to Yahoo style (BRK.B, BRK B -> BRK-B)."""
+    return (
+        values.astype(str)
+        .str.upper()
+        .str.strip()
+        .str.replace(r"[.\s]+", "-", regex=True)
+    )
+
+
+def _fetch_sp500_listing() -> pd.DataFrame:
+    """Scrape the S&P 500 constituents table from Wikipedia."""
+    response = requests.get(WIKI_SP500_URL, headers=HEADERS, timeout=TIMEOUT)
+    response.raise_for_status()
+    try:
+        tables = pd.read_html(io.StringIO(response.text), header=0)
+    except ValueError as exc:
+        raise ValueError("S&P500 표를 읽지 못했습니다.") from exc
+    if not tables:
+        raise ValueError("S&P500 표가 비어 있습니다.")
+
+    df = tables[0].rename(
+        columns={
+            "Security": "Name",
+            "Ticker symbol": "Symbol",
+            "GICS Sub-Industry": "Industry",
+        }
+    )
+    if "Symbol" not in df.columns or "Name" not in df.columns:
+        raise ValueError("S&P500 표 형식이 변경되었습니다.")
+
+    df = df.copy()
+    # Yahoo uses BRK-B where Wikipedia writes BRK.B.
+    df["Symbol"] = _normalize_us_code(df["Symbol"])
+    df["Name"] = df["Name"].astype(str).str.strip()
+    df["Industry"] = df.get("Industry", "").fillna("").astype(str)
+    df["Market"] = "US"
+    df["Exchange"] = "S&P500"
+    return df[["Symbol", "Name", "Market", "Industry", "Exchange"]].rename(
+        columns={"Symbol": "Code"}
+    )
+
+
+def _fetch_naver_us_listing(market: str) -> pd.DataFrame:
+    """Page through Naver's US market-value listing for NASDAQ or NYSE."""
+    exchange = NAVER_US_EXCHANGE.get(market)
+    if exchange is None:
+        raise ValueError(f"지원하지 않는 시장입니다: {market}")
+
+    rows: list[dict] = []
+    for page in range(1, 101):
+        url = (
+            f"{NAVER_US_LISTING_URL.format(exchange=exchange)}"
+            f"?page={page}&pageSize=60"
+        )
+        response = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
+        response.raise_for_status()
+        stocks = (response.json() or {}).get("stocks") or []
+        if not stocks:
+            break
+        rows.extend(stocks)
+    if not rows:
+        raise ValueError(f"{market} 종목 목록이 비어 있습니다.")
+
+    df = pd.DataFrame(rows)
+    if "symbolCode" not in df.columns:
+        raise ValueError(f"{market} 응답 형식이 변경되었습니다.")
+    industries = df["industryCodeType"] if "industryCodeType" in df.columns else None
+    result = pd.DataFrame(
+        {
+            "Code": _normalize_us_code(df["symbolCode"]),
+            "Name": (
+                df.get("stockNameEng", df.get("stockName", ""))
+                .astype(str)
+                .str.strip()
+            ),
+            "Market": "US",
+            "Industry": industries.apply(
+                lambda item: str(item.get("industryGroupKor") or "")
+                if isinstance(item, dict)
+                else ""
+            )
+            if industries is not None
+            else "",
+            "Exchange": market,
+        }
+    )
+    return result
+
+
+def _fetch_us_market(market: str) -> pd.DataFrame:
+    if market == "S&P500":
+        return _fetch_sp500_listing()
+    return _fetch_naver_us_listing(market)
+
+
 def get_us_listing() -> pd.DataFrame:
     """Return a de-duplicated S&P500/NASDAQ/NYSE ticker list.
 
-    FinanceDataReader's US listings only provide symbol/name/industry, so price,
-    market cap and share count are fetched later from Yahoo Finance.
+    Each market is fetched independently with retries and a per-request timeout.
+    If a market fails, the bundled snapshot fills only that market, so a partial
+    outage never empties the whole search list. ``listing_source`` in ``attrs``
+    tells the UI whether live data, the snapshot, or a mix was used.
     """
     frames: list[pd.DataFrame] = []
-    for market_name in ("S&P500", "NASDAQ", "NYSE"):
-        try:
-            df = fdr.StockListing(market_name)
-        except Exception:
-            continue
-        if df is None or df.empty:
-            continue
-        symbol_column = "Symbol" if "Symbol" in df.columns else "Code"
-        if symbol_column not in df.columns or "Name" not in df.columns:
-            continue
-        columns = [symbol_column, "Name"]
-        if "Industry" in df.columns:
-            columns.append("Industry")
-        temp = df[columns].rename(columns={symbol_column: "Code"})
-        temp["Market"] = "US"
-        if "Industry" not in temp.columns:
-            temp["Industry"] = ""
-        frames.append(temp)
+    failed: list[str] = []
+    last_error: Exception | None = None
+
+    for market in US_MARKETS:
+        loaded: pd.DataFrame | None = None
+        for attempt in range(2):
+            try:
+                loaded = _fetch_us_market(market)
+                if loaded is not None and not loaded.empty:
+                    break
+            except Exception as exc:
+                last_error = exc
+            time.sleep(0.8 * (attempt + 1))
+        if loaded is not None and not loaded.empty:
+            frames.append(loaded)
+        else:
+            failed.append(market)
+
+    live_markets = len(frames)
+    snapshot_used: list[str] = []
+    snapshot = _load_snapshot(US_SNAPSHOT)
+
+    if failed and snapshot is not None and not snapshot.empty and "Exchange" in snapshot:
+        fill = snapshot[snapshot["Exchange"].isin(failed)].drop(
+            columns=["Exchange"], errors="ignore"
+        )
+        if not fill.empty:
+            frames.append(fill)
+            snapshot_used = failed
+    elif not frames and snapshot is not None and not snapshot.empty:
+        frames = [snapshot.drop(columns=["Exchange"], errors="ignore")]
+        snapshot_used = list(US_MARKETS)
 
     if not frames:
-        return pd.DataFrame(
-            columns=["Code", "Name", "Market", "Close", "Marcap", "Stocks"]
-        )
+        if last_error is not None:
+            raise last_error
+        return _empty_us_listing()
 
     df = pd.concat(frames, ignore_index=True).drop_duplicates("Code")
     df["Code"] = df["Code"].astype(str).str.upper().str.strip()
@@ -206,11 +434,16 @@ def get_us_listing() -> pd.DataFrame:
     df["Close"] = float("nan")
     df["Marcap"] = float("nan")
     df["Stocks"] = float("nan")
-    return (
+    result = (
         df[["Code", "Name", "Market", "Industry", "Close", "Marcap", "Stocks"]]
         .sort_values("Code")
         .reset_index(drop=True)
     )
+    result.attrs["listing_source"] = (
+        "snapshot" if live_markets == 0 else ("mixed" if snapshot_used else "live")
+    )
+    result.attrs["listing_failed_markets"] = list(snapshot_used or failed)
+    return result
 
 
 def search_stocks(listing: pd.DataFrame, query: str, limit: int = 50) -> pd.DataFrame:

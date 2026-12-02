@@ -1044,6 +1044,17 @@ def render_sidebar() -> tuple[str, str, str] | None:
         st.sidebar.error("종목 목록이 비어 있습니다.")
         return None
 
+    listing_source = str(listing.attrs.get("listing_source", "live"))
+    if listing_source == "snapshot":
+        st.sidebar.warning(
+            "실시간 종목 목록을 불러오지 못해 내장 스냅샷을 사용 중입니다."
+        )
+    elif listing_source == "mixed":
+        failed = ", ".join(listing.attrs.get("listing_failed_markets", []) or [])
+        st.sidebar.warning(
+            f"일부 시장 목록을 불러오지 못해 스냅샷으로 보완했습니다: {failed}"
+        )
+
     query = st.sidebar.text_input(
         "종목명 또는 코드",
         placeholder=(
