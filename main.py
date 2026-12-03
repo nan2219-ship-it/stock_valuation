@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import html
 
 import numpy as np
 import pandas as pd
@@ -102,6 +103,54 @@ def fmt_multiple(value: float, digits: int = 1) -> str:
     if value is None or pd.isna(value):
         return "-"
     return f"{value:,.{digits}f}배"
+
+
+def _heat_color(value: float, baseline: float, span: float) -> str:
+    """Blue below the baseline, black at it, red above it."""
+    if (
+        value is None
+        or baseline is None
+        or pd.isna(value)
+        or pd.isna(baseline)
+        or not span
+        or span <= 0
+    ):
+        return "#111827"
+    offset = max(-1.0, min(1.0, (float(value) - float(baseline)) / float(span)))
+    if offset < 0:
+        start, end, weight = (17, 24, 39), (29, 78, 216), -offset
+    else:
+        start, end, weight = (17, 24, 39), (185, 28, 28), offset
+    red, green, blue = (
+        round(start[i] + (end[i] - start[i]) * weight) for i in range(3)
+    )
+    return f"#{red:02x}{green:02x}{blue:02x}"
+
+
+def render_metric_card(
+    label: str,
+    value: str,
+    color: str = "#111827",
+    note: str = "",
+    accent: bool = False,
+) -> None:
+    """Metric-style card whose value can be tinted by a valuation heat color."""
+    border = color if accent else "#e5e7eb"
+    width = "2px" if accent else "1px"
+    st.markdown(
+        f"""
+        <div style="border:{width} solid {border}; border-radius:0.65rem;
+                    padding:0.85rem 1rem; background:#ffffff; min-height:96px;">
+          <div style="font-size:0.82rem; color:#6b7280;">{html.escape(label)}</div>
+          <div style="font-size:1.75rem; font-weight:700; color:{color};
+                      line-height:1.25; margin-top:0.2rem;">{html.escape(value)}</div>
+          <div style="font-size:0.72rem; color:#9ca3af; margin-top:0.25rem;">
+            {html.escape(note)}
+          </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
 
 
 def render_scenario_chart(
@@ -200,6 +249,16 @@ def load_listing(region: str = "KR") -> pd.DataFrame:
     if str(region).upper() == "US":
         return ds.get_us_listing()
     return ds.get_krx_listing()
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def load_nominal_gdp(region: str) -> tuple[float, int]:
+    return ds.fetch_nominal_gdp(region)
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def load_buffett_history(region: str) -> pd.DataFrame:
+    return ds.fetch_buffett_history(region)
 
 
 @st.cache_data(ttl=3600, show_spinner="재무 데이터를 불러오는 중입니다...")
@@ -1145,6 +1204,240 @@ def get_bundle(code: str, market: str) -> ds.StockBundle | None:
 # ---------------------------------------------------------------------------
 # Pages
 # ---------------------------------------------------------------------------
+def _annual_growth_points(
+    annual: pd.DataFrame | None, columns: tuple[str, ...]
+) -> list[tuple[int, float]]:
+    """Annual values keyed by fiscal year, de-duplicated and sorted."""
+    if annual is None or annual.empty:
+        return []
+    column = next((name for name in columns if name in annual.columns), None)
+    if column is None:
+        return []
+    series = pd.to_numeric(annual[column], errors="coerce").dropna()
+    points: dict[int, float] = {}
+    for index, value in series.items():
+        try:
+            year = pd.Timestamp(index).year
+        except (TypeError, ValueError):
+            continue
+        if pd.notna(value):
+            points[year] = float(value)
+    return sorted(points.items())
+
+
+def compute_pegr(
+    bundle: ds.StockBundle, per: float
+) -> tuple[float, float, str]:
+    """Return (PEGR, EPS growth rate, basis).
+
+    Forward estimates are preferred: forward PER ÷ expected EPS growth. When
+    consensus EPS is unavailable, fall back to 3-year EPS CAGR and then to the
+    latest year-over-year growth. Non-positive growth makes PEGR meaningless.
+    """
+    price = float(getattr(bundle.profile, "price", float("nan")))
+    estimates: dict[int, float] = {}
+    for item in getattr(bundle, "consensus_estimates", []) or []:
+        try:
+            year = int(item.get("year"))
+            value = item.get("eps")
+            if value is None:
+                continue
+            eps = float(value)
+        except (TypeError, ValueError):
+            continue
+        if pd.notna(eps) and eps > 0:
+            estimates[year] = eps
+    points = sorted(estimates.items())
+
+    if len(points) >= 2:
+        (year0, eps0), (year1, eps1) = points[0], points[1]
+        growth = eps1 / eps0 - 1
+        forward_per = price / eps0 if pd.notna(price) and price > 0 else per
+        if growth > 0 and pd.notna(forward_per) and forward_per > 0:
+            return (
+                forward_per / (growth * 100),
+                growth,
+                f"{year0}E→{year1}E 컨센서스 EPS",
+            )
+
+    history: list[tuple[int, float]] = []
+    growth_label = "EPS"
+    for columns, label in ((("DilutedEPS", "BasicEPS"), "EPS"), (("NetIncome",), "순이익")):
+        history = _annual_growth_points(bundle.annual, columns)
+        if len(history) >= 2:
+            growth_label = label
+            break
+    else:
+        history = []
+
+    if len(points) == 1 and history:
+        year, eps = points[0]
+        last_year, last_value = history[-1]
+        if year > last_year and last_value > 0:
+            growth = eps / last_value - 1
+            if growth > 0 and pd.notna(per) and per > 0:
+                return (
+                    per / (growth * 100),
+                    growth,
+                    f"{last_year}→{year}E 컨센서스 EPS",
+                )
+
+    if len(history) >= 2:
+        (year0, value0), (year1, value1) = history[0], history[-1]
+        years = max(year1 - year0, 1)
+        if value0 > 0 and value1 > 0:
+            growth = (value1 / value0) ** (1 / years) - 1
+            if growth > 0 and pd.notna(per) and per > 0:
+                return per / (growth * 100), growth, f"최근 {years}년 {growth_label} CAGR"
+        (prev_year, prev_value), (last_year, last_value) = history[-2], history[-1]
+        if (
+            prev_value > 0
+            and last_value > 0
+            and last_year > prev_year
+            and pd.notna(per)
+            and per > 0
+        ):
+            growth = last_value / prev_value - 1
+            if growth > 0:
+                return per / (growth * 100), growth, f"최근 1년 {growth_label} 성장률"
+
+    return float("nan"), float("nan"), ""
+
+
+def render_buffett_indicator(region: str) -> None:
+    """Market-cap to GDP ratio for the selected market (Buffett Indicator)."""
+    region = "US" if str(region).upper() == "US" else "KR"
+    try:
+        listing = load_listing(region)
+    except Exception:
+        return
+    if listing is None or listing.empty or "Marcap" not in listing.columns:
+        return
+
+    market_cap = float(pd.to_numeric(listing["Marcap"], errors="coerce").sum())
+    if pd.isna(market_cap) or market_cap <= 0:
+        return
+
+    gdp, gdp_year = load_nominal_gdp(region)
+    ratio = market_cap / gdp if pd.notna(gdp) and gdp > 0 else float("nan")
+
+    history = load_buffett_history(region)
+    recent_average = (
+        float(history["ratio"].tail(10).mean())
+        if history is not None and not history.empty
+        else float("nan")
+    )
+    market_label = "미국 3대 거래소" if region == "US" else "KOSPI·KOSDAQ·KONEX"
+    ratio_color = _heat_color(
+        ratio * 100 if pd.notna(ratio) else float("nan"),
+        recent_average,
+        max(abs(recent_average) * 0.5, 20) if pd.notna(recent_average) else 50,
+    )
+    ratio_note = (
+        f"최근 10년 평균 {recent_average:.0f}% 대비"
+        if pd.notna(recent_average)
+        else "장기 평균 데이터 없음"
+    )
+
+    st.subheader("시장 전체 밸류에이션 — 버핏 지수")
+    columns = st.columns(3)
+    with columns[0]:
+        render_metric_card(
+            "시장 시가총액", fmt_market_cap(market_cap), note=market_label
+        )
+    with columns[1]:
+        render_metric_card(
+            f"명목 GDP ({gdp_year})" if gdp_year else "명목 GDP",
+            fmt_market_cap(gdp),
+            note="World Bank 연간",
+        )
+    with columns[2]:
+        render_metric_card(
+            "버핏 지수",
+            f"{ratio * 100:,.1f}%" if pd.notna(ratio) else "-",
+            color=ratio_color,
+            note=ratio_note,
+            accent=pd.notna(ratio),
+        )
+    st.caption("색상: 최근 10년 평균 대비 낮음(파랑) → 평균(검정) → 높음(빨강)")
+    st.caption(
+        f"{market_label} 시가총액 ÷ 명목 GDP. 100%를 넘으면 시장 규모가 GDP보다 큽니다. "
+        "국가별 이익 구조·금리·상장 구조에 따라 적정 수준이 달라 절대 기준으로 쓰지 마세요. "
+        f"GDP: World Bank {gdp_year or '-'} 연간 명목 GDP(현지 통화). "
+        "자세한 계산 기준은 '계산기준 > 버핏 지수'를 참고하세요."
+    )
+
+    if history is not None and not history.empty:
+        st.markdown("**장기 추이 (연간, World Bank)**")
+        figure = go.Figure()
+        figure.add_trace(
+            go.Scatter(
+                x=history["year"],
+                y=history["ratio"],
+                mode="lines+markers",
+                name="World Bank 연간",
+                line=dict(color="#8b1e2d", width=2.4),
+                marker=dict(size=4, color="#8b1e2d"),
+                hovertemplate="%{x}년 · %{y:.1f}%<extra></extra>",
+            )
+        )
+        if pd.notna(ratio):
+            current_year = pd.Timestamp.today().year
+            last_year = int(history["year"].max())
+            if current_year <= last_year:
+                current_year = last_year + 1
+            figure.add_trace(
+                go.Scatter(
+                    x=[current_year],
+                    y=[ratio * 100],
+                    mode="markers",
+                    name="현재(앱 산식)",
+                    marker=dict(
+                        size=13,
+                        symbol="diamond",
+                        color="#d97706",
+                        line=dict(width=1, color="#92400e"),
+                    ),
+                    hovertemplate="현재(앱 산식) · %{y:.1f}%<extra></extra>",
+                )
+            )
+        figure.add_hline(
+            y=recent_average,
+            line_dash="dot",
+            line_color="#6b7280",
+            annotation_text=f"최근 10년 평균 {recent_average:.0f}%",
+            annotation_position="top left",
+            annotation_font_size=10,
+        )
+        figure.add_hline(
+            y=100,
+            line_dash="dash",
+            line_color="#d1d5db",
+            annotation_text="100%",
+            annotation_position="bottom right",
+            annotation_font_size=10,
+        )
+        figure.update_layout(
+            height=330,
+            margin=dict(l=8, r=8, t=30, b=8),
+            hovermode="x unified",
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0),
+        )
+        figure.update_xaxes(dtick=5, tickformat="d")
+        figure.update_yaxes(ticksuffix="%")
+        st.plotly_chart(
+            figure,
+            width="stretch",
+            config={"displayModeBar": False},
+            key=f"buffett_history_{region}",
+        )
+        st.caption(
+            "World Bank의 상장기업 시가총액/GDP 연간 시계열입니다. "
+            "주황 다이아몬드는 현재 앱 산식(거래소 합계 ÷ GDP)으로, World Bank의 자국 상장기업 기준과 "
+            "범위가 달라 같은 선상에서 직접 비교할 때는 차이를 감안하세요."
+        )
+
+
 def render_dashboard(bundle: ds.StockBundle) -> None:
     profile = bundle.profile
     _set_currency(profile.currency)
@@ -1173,6 +1466,8 @@ def render_dashboard(bundle: ds.StockBundle) -> None:
         if pd.notna(bps) and bps > 0:
             pbr = profile.price / bps
 
+    pegr, pegr_growth, pegr_basis = compute_pegr(bundle, per)
+
     columns = st.columns(6)
     columns[0].metric("현재가", fmt_price(profile.price), delta=fmt_pct(change_pct, signed=True), border=True)
     columns[1].metric("시가총액", fmt_market_cap(profile.market_cap), border=True)
@@ -1182,6 +1477,8 @@ def render_dashboard(bundle: ds.StockBundle) -> None:
     columns[5].metric("배당수익률", fmt_pct(bundle.metrics.get("dividend_yield", float("nan"))), border=True)
     st.caption(f"주가 기준일: {price_date} · PER/PBR은 최근 EPS/BPS 기준으로 재계산")
 
+    st.divider()
+    render_buffett_indicator(profile.market)
     st.divider()
     left, right = st.columns([2.2, 1])
     with left:
@@ -1207,6 +1504,19 @@ def render_dashboard(bundle: ds.StockBundle) -> None:
                 else ""
             )
         )
+        pegr_note = (
+            f"기준 1.0 · 성장률 {pegr_growth * 100:.1f}% · {pegr_basis}"
+            if pd.notna(pegr_growth) and pegr_basis
+            else "기준 1.0 · 성장률 0 이하 또는 데이터 부족"
+        )
+        render_metric_card(
+            "PEGR",
+            f"{pegr:,.2f}" if pd.notna(pegr) else "-",
+            color=_heat_color(pegr, 1.0, 1.0),
+            note=pegr_note,
+            accent=pd.notna(pegr),
+        )
+        st.caption("색상: 파랑 = 1 미만 · 검정 = 1 부근 · 빨강 = 1 초과")
 
     st.divider()
     render_valuation_history(bundle)
@@ -3670,6 +3980,8 @@ def render_methodology() -> None:
             "영구성장률 기준",
             "RIM",
             "EV/EBITDA",
+            "버핏 지수",
+            "PEGR",
             "공통 지표",
             "가정과 한계",
         ]
@@ -3692,8 +4004,9 @@ def render_methodology() -> None:
 | 다년도 컨센서스 (미국) | **Yahoo Finance earningsTrend** | `0y`·`+1y` 매출·EPS 추정치 |
 | 동일 업종 PER | **네이버 금융 + Yahoo Finance** | 같은 업종 피어의 PER 중앙값 (한국·미국) |
 | 상세 재무제표 | **Yahoo Finance Fundamentals Timeseries** | 손익계산서, 재무상태표, 현금흐름표, TTM EPS |
-| 미국 종목 목록 | **FinanceDataReader** (S&P500·NASDAQ·NYSE) | 티커, 회사명, 업종 |
-| 미국 시세·지표 | **Yahoo Finance quoteSummary** | 현재가, 시가총액, 발행주식수, EPS/BPS, 52주 최고·최저 |
+| 미국 종목 목록 | **Wikipedia S&P500 + 네이버 금융(미국)** | S&P500·NASDAQ·NYSE 티커, 회사명, 업종, 시가총액 |
+| 미국 시세·지표 | **Yahoo quoteSummary + 네이버 금융(미국)** | 현재가, 시가총액, 발행주식수, EPS/BPS, 52주 최고·최저 (Yahoo 실패 시 네이버 폴백) |
+| 시장 GDP | **World Bank API** | 버핏 지수 계산용 명목 GDP (현지 통화, 연간) |
 """
         )
         st.caption(
@@ -3724,7 +4037,14 @@ Yahoo Finance
   GET https://query1.finance.yahoo.com/ws/fundamentals-timeseries/v1/finance/timeseries/{symbol}
       ?symbol={symbol}&type=annualTotalRevenue,annualOperatingIncome,...
       &period1=...&period2=...
-  symbol: KOSPI=005930.KS, KOSDAQ=247540.KQ""",
+  symbol: KOSPI=005930.KS, KOSDAQ=247540.KQ
+
+네이버 금융 (미국 목록·시세 폴백)
+  GET https://api.stock.naver.com/stock/exchange/{NASDAQ|NYSE}/marketValue
+  GET https://api.stock.naver.com/stock/{reutersCode}/basic
+
+World Bank (버핏 지수용 GDP)
+  GET https://api.worldbank.org/v2/country/{KOR|USA}/indicator/NY.GDP.MKTP.CN""",
             language="text",
         )
 
@@ -3735,8 +4055,8 @@ Yahoo Finance
 - 네이버 금융 요약: 매출·영업이익·순이익은 **억원**, EPS·BPS·DPS는 **원**, 비율은 **%**
 - 화면 표시: 금액은 `억원` 또는 `조원`, 주가는 `원`, 비율은 `%`
 - 미국 주식: **USD**, 화면 금액은 `$` 및 `백만 달러`, 주가는 `$`로 표시합니다.
-- PER/PBR은 EPS·BPS와 현재가로 재계산합니다. (한국: 네이버, 미국: Yahoo)
-- 동일 업종 PER은 네이버 `industryCompareInfo`(한국) 또는 FDR 업종 분류(미국)에서
+- PER/PBR은 EPS·BPS와 현재가로 재계산합니다. (한국: 네이버, 미국: Yahoo → 실패 시 네이버)
+- 동일 업종 PER은 네이버 `industryCompareInfo`(한국) 또는 미국 종목 업종 분류에서
   같은 업종 피어 최대 6개의 PER 중앙값으로 계산합니다.
 
 **다년도 컨센서스**
@@ -3752,7 +4072,9 @@ Yahoo Finance
 
 **미국 주식**
 - 사이드바에서 시장을 **미국**으로 선택하고 티커·회사명으로 검색합니다.
-- 시세·재무제표·PER/EPS는 Yahoo Finance에서 가져옵니다.
+- 종목 목록은 **Wikipedia S&P500**과 **네이버 금융(미국)** 의 NASDAQ·NYSE 목록을 합칩니다.
+- 시세·재무제표·PER/EPS는 Yahoo Finance에서 가져오며, `quoteSummary`가 차단되면
+  네이버 `basic`의 시가총액·주식수·EPS·BPS·PER/PBR로 보완합니다.
 - 컨센서스는 Yahoo의 **매출·EPS 추정치**를 사용하며, 영업이익은 최근 영업이익률로 추정합니다.
 - 화면 금액은 **USD·백만 달러** 기준이며, DCF/RIM/EV에 컨센서스와 매뉴얼 입력을 함께 사용할 수 있습니다.
 """
@@ -4080,8 +4402,9 @@ Yahoo Finance
 - 목표 배수는 성장률·마진·위험을 반영해 조정합니다. 단순히 동종 업종 평균을 쓰면 안 됩니다.
 
 **PER·PEG**
-- PEG = PER ÷ EPS 성장률은 간편하지만 **위험·마진·ROIC·성장 지속기간**을 무시합니다.
-- 성장률이 둔화되는 기업에 높은 PEG를 적용하면 과대평가됩니다.
+- PEGR(=PEG) = PER ÷ EPS 성장률은 간편하지만 **위험·마진·ROIC·성장 지속기간**을 무시합니다.
+- PEGR은 컨센서스가 있으면 Forward PER과 예상 성장률로 계산하고, 없으면 과거 CAGR을 사용합니다.
+- 성장률이 둔화되는 기업에 높은 PEGR을 적용하면 과대평가됩니다.
 - PER은 적자·일회성 이익에 취약하므로 DCF와 교차 검증합니다.
 """
         )
@@ -4471,9 +4794,176 @@ Yahoo Finance
         )
 
     # ------------------------------------------------------------------
-    # Common metrics
+    # Buffett indicator
     # ------------------------------------------------------------------
     with tabs[8]:
+        st.subheader("버핏 지수 (Buffett Indicator)")
+        st.markdown(
+            """
+버핏 지수는 한 나라의 **전체 상장기업 시가총액을 명목 GDP로 나눈 값**입니다. 워런 버핏이
+"어떤 시점의 밸류에이션 수준을 보여주는 가장 좋은 단일 지표일 것"이라고 언급하면서
+널리 알려졌습니다.
+
+**계산식**
+
+`버핏 지수 = 전체 상장기업 시가총액 ÷ 명목 GDP × 100`
+
+| 시장 | 분자(시가총액) | 분모(GDP) |
+| --- | --- | --- |
+| 한국 | KOSPI + KOSDAQ + KONEX 상장종목 시가총액 합계 (KRW) | World Bank 한국 명목 GDP (KRW, 연간) |
+| 미국 | NASDAQ + NYSE + S&P500 종목 시가총액 합계 (USD, 중복 제거) | World Bank 미국 명목 GDP (USD, 연간) |
+
+**해석**
+
+| 수준 | 일반적 해석 |
+| --- | --- |
+| 100% | 시가총액과 GDP가 같은 수준 |
+| 100% 초과 | 시장이 경제 규모보다 크게 평가된 구간 |
+| 100% 미만 | 상대적으로 저평가된 구간 |
+| 150% 이상 | 역사적으로 매우 높은 수준 |
+
+**주의할 점**
+
+- GDP는 **연간 확정치**라 최대 1년가량 지연될 수 있습니다. 시가총액은 조회 시점 기준입니다.
+- 미국 지수에는 미국 거래소에 상장된 **해외 기업 ADR**과 대형 기술주가 포함되어 구조적으로 높게 나옵니다.
+- 한국은 수출 비중과 대기업 집중도가 커서 GDP 대비 해석에 주의해야 합니다.
+- 금리·기업 마진·상장 구조가 변하면 적정 배수 자체가 달라집니다. **절대 기준이 아니라 같은 시장의 장기 평균과 비교**하세요.
+- 버핏 지수는 시장 전체의 온도만 보여줄 뿐, 개별 종목의 적정주가를 알려주지 않습니다.
+  DCF·RIM·EV/EBITDA와 함께 참고하세요.
+
+현재 값은 **대시보드 > 시장 전체 밸류에이션 — 버핏 지수**에서 확인할 수 있습니다.
+"""
+        )
+        st.info(
+            "버핏 지수는 '시장이 GDP 대비 비싼가'를 보는 거친 지표입니다. "
+            "금리와 이익 성장률을 함께 보지 않으면 고평가·저평가를 단정할 수 없습니다."
+        )
+
+    # ------------------------------------------------------------------
+    # PEGR
+    # ------------------------------------------------------------------
+    with tabs[9]:
+        st.subheader("PEGR (PEG Ratio)")
+        st.markdown(
+            """
+PEGR은 **PER을 EPS 성장률로 나눈 값**입니다. "이익 성장 속도에 비해 주가가
+몇 배로 평가되고 있는가"를 보는 지표로, 일반적으로 **PEG와 같은 의미**로 사용됩니다.
+
+**계산식**
+
+`PEGR = PER ÷ EPS 성장률(%)`
+
+성장률은 % 숫자로 넣습니다. (예: 20% → 20)
+
+| PER | EPS 성장률 | PEGR | 해석 |
+| --- | --- | --- | --- |
+| 30배 | 15% | 2.0 | 성장 대비 비싼 편 |
+| 30배 | 30% | 1.0 | 성장률과 밸류에이션 균형 |
+| 20배 | 25% | 0.8 | 성장 대비 저평가 가능성 |
+| 40배 | 20% | 2.0 | 높은 성장 프리미엄 반영 |
+
+**이 앱의 계산**
+
+- **PER**: 현재가 ÷ EPS(TTM). 한국은 네이버, 미국은 Yahoo(실패 시 네이버) 값을 사용합니다.
+- **성장률**: 컨센서스 EPS가 2개년 이상 있으면 **Forward PER ÷ 예상 EPS 성장률**을 사용합니다.
+  컨센서스가 부족하면 최근 3년 EPS CAGR, 그다음 최근 1년 EPS 성장률 순으로 대체합니다.
+- 성장률이 **0 이하**이거나 EPS·PER이 유효하지 않으면 PEGR을 표시하지 않습니다.
+- 대시보드의 PEGR 카드에 마우스를 올리면 적용된 성장률과 기준을 확인할 수 있습니다.
+
+**해석 기준**
+
+| PEGR | 일반적 해석 |
+| --- | --- |
+| 1 미만 | 성장률 대비 저평가 (또는 시장이 성장을 의심) |
+| 1 전후 | 성장과 밸류에이션의 균형 |
+| 1~2 | 성장 프리미엄이 일부 반영 |
+| 2 초과 | 성장 대비 고평가 가능성 |
+
+**계산 예시**
+
+*예시 1 — 컨센서스가 있을 때 (Forward)*
+
+| 단계 | 값 | 계산 |
+| --- | --- | --- |
+| 현재가 | 50,000원 |  |
+| 2026E EPS | 2,000원 | Forward PER = 50,000 ÷ 2,000 = **25배** |
+| 2027E EPS | 2,400원 | EPS 성장률 = 2,400 ÷ 2,000 − 1 = **20%** |
+| PEGR |  | 25 ÷ 20 = **1.25** |
+
+*예시 2 — 컨센서스가 없을 때 (Trailing + CAGR)*
+
+| 단계 | 값 | 계산 |
+| --- | --- | --- |
+| PER | 30배 | 현재가 ÷ EPS(TTM) |
+| 최근 3년 EPS CAGR | 15% | (최근 EPS ÷ 3년 전 EPS)^(1/3) − 1 |
+| PEGR |  | 30 ÷ 15 = **2.0** |
+
+*예시 3 — PEGY (배당 포함)*
+
+| 단계 | 값 | 계산 |
+| --- | --- | --- |
+| PER | 20배 |  |
+| EPS 성장률 | 10% |  |
+| 배당수익률 | 3% |  |
+| PEGY |  | 20 ÷ (10 + 3) = **1.54** |
+
+*예시 4 — 역성장*
+
+| 단계 | 값 | 결과 |
+| --- | --- | --- |
+| PER | 18배 |  |
+| EPS 성장률 | −5% |  |
+| PEGR |  | **계산하지 않음 (N/A)** |
+
+**업종별 참고 범위**
+
+아래 범위는 실무에서 흔히 참고하는 경험적 구간이며, **절대적인 적정 기준이 아닙니다.**
+같은 업종이라도 성장 단계·금리·마진·ROIC에 따라 달라집니다.
+
+| 업종 | 통상 참고 범위 | 해석 포인트 |
+| --- | --- | --- |
+| 반도체·장비 | 0.8 ~ 1.8 | 업황 정점 EPS가 성장률을 왜곡할 수 있음 |
+| 소프트웨어·SaaS | 1.5 ~ 3.0 | 성장 지속기간, SBC·희석, FCF 마진 확인 |
+| 인터넷·플랫폼 | 1.2 ~ 2.5 | 광고·소비 경기 민감도 |
+| 바이오·헬스케어 | 1.5 ~ 3.5 | 파이프라인·임상 불확실성이 커 범위가 넓음 |
+| 소비재(필수) | 1.0 ~ 2.0 | 안정 성장, 배당 포함 여부 확인 |
+| 소비재(경기) | 0.8 ~ 1.8 | 경기 사이클과 재고 수준 |
+| 금융·은행·보험 | 0.6 ~ 1.2 | 규제·금리·대손 비용 |
+| 산업재 | 0.9 ~ 1.8 | CAPEX 사이클, 수주 잔고 |
+| 에너지·소재·화학 | 0.7 ~ 1.5 | 원자재 가격·정점 이익 주의 |
+| 유틸리티·통신 | 1.0 ~ 2.0 | 저성장·배당주, 금리 민감 |
+| 자동차 | 0.7 ~ 1.5 | 사이클·전동화 투자 부담 |
+| 리츠·부동산 | 0.8 ~ 1.5 | 금리·공실률·LTV |
+
+**성장 단계별 참고 범위**
+
+| 성장 단계 | EPS 성장률 | 참고 PEGR |
+| --- | --- | --- |
+| 성숙·저성장 | 0 ~ 5% | 0.7 ~ 1.2 |
+| 안정 성장 | 5 ~ 15% | 1.0 ~ 1.8 |
+| 고성장 | 15 ~ 30% | 1.5 ~ 2.5 |
+| 초고성장 | 30% 이상 | 2.0 ~ 3.5 (지속기간 확인) |
+| 역성장·적자 | 0% 이하 | 적용 곤란 (N/A) |
+
+**주의할 점**
+
+- 성장률 가정에 매우 민감합니다. 성장률이 20%에서 25%로만 바뀌어도 PEGR은 크게 달라집니다.
+- 성장의 **질(ROIC > WACC)** 과 지속기간, 위험을 반영하지 못합니다.
+- Trailing PER과 Forward 성장률을 섞으면 왜곡될 수 있어, 이 앱은 컨센서스가 있으면 Forward PER을 함께 사용합니다.
+- 적자 기업, 역성장 기업, 경기 정점 기업에는 적용하기 어렵습니다.
+- 업종·금리 환경에 따라 적정 PEGR이 달라지므로 **동일 업종·동일 성장 단계**끼리 비교해야 합니다.
+- 단독 매매 신호가 아니라 DCF·RIM·EV/EBITDA를 보완하는 **스크리닝 지표**로 사용하세요.
+"""
+        )
+        st.info(
+            "PEGR이 1보다 낮다고 무조건 저평가가 아닙니다. "
+            "성장률의 신뢰도, ROIC, 부채비율, 성장 지속기간을 함께 확인하세요."
+        )
+
+    # ------------------------------------------------------------------
+    # Common metrics
+    # ------------------------------------------------------------------
+    with tabs[10]:
         st.subheader("공통 지표")
         st.markdown(
             """
@@ -4515,7 +5005,7 @@ Yahoo Finance
     # ------------------------------------------------------------------
     # Assumptions and limitations
     # ------------------------------------------------------------------
-    with tabs[9]:
+    with tabs[11]:
         st.subheader("가정과 한계")
         st.markdown(
             """

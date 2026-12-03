@@ -55,6 +55,14 @@ NAVER_US_LISTING_URL = (
     "https://api.stock.naver.com/stock/exchange/{exchange}/marketValue"
 )
 NAVER_US_EXCHANGE = {"NASDAQ": "NASDAQ", "NYSE": "NYSE"}
+WORLD_BANK_GDP_URL = (
+    "https://api.worldbank.org/v2/country/{country}/indicator/"
+    "NY.GDP.MKTP.CN?format=json&per_page=20&date=2010:2026"
+)
+WORLD_BANK_MARCAP_URL = (
+    "https://api.worldbank.org/v2/country/{country}/indicator/"
+    "CM.MKT.LCAP.GD.ZS?format=json&per_page=100&date=1980:2026"
+)
 
 TIMEOUT = 25
 HEADERS = {
@@ -226,7 +234,11 @@ def get_krx_listing() -> pd.DataFrame:
     try:
         df = fdr.StockListing("KRX")
         if df is not None and not df.empty:
-            return _clean_krx_listing(df)
+            cleaned = _clean_krx_listing(df)
+            # The current-day file is published before the market opens and can
+            # contain only NaNs for price/market cap; use an older file instead.
+            if cleaned["Marcap"].notna().any():
+                return cleaned
     except Exception as exc:
         last_error = exc
 
@@ -275,7 +287,9 @@ def _get_krx_listing_from_cache(max_lookback_days: int = 14) -> pd.DataFrame | N
         except Exception:
             continue
         if not df.empty:
-            return df
+            marcap = pd.to_numeric(df.get("Marcap"), errors="coerce")
+            if marcap is not None and marcap.notna().any():
+                return df
     return None
 
 
@@ -333,8 +347,19 @@ def _fetch_sp500_listing() -> pd.DataFrame:
     df["Market"] = "US"
     df["Exchange"] = "S&P500"
     df["ReutersCode"] = ""
+    df["Close"] = float("nan")
+    df["Marcap"] = float("nan")
     return df[
-        ["Symbol", "Name", "Market", "Industry", "Exchange", "ReutersCode"]
+        [
+            "Symbol",
+            "Name",
+            "Market",
+            "Industry",
+            "Exchange",
+            "ReutersCode",
+            "Close",
+            "Marcap",
+        ]
     ].rename(columns={"Symbol": "Code"})
 
 
@@ -384,6 +409,16 @@ def _fetch_naver_us_listing(market: str) -> pd.DataFrame:
                 df["reutersCode"].fillna("").astype(str).str.strip()
                 if "reutersCode" in df.columns
                 else ""
+            ),
+            "Close": (
+                pd.to_numeric(df["closePriceRaw"], errors="coerce")
+                if "closePriceRaw" in df.columns
+                else float("nan")
+            ),
+            "Marcap": (
+                pd.to_numeric(df["marketValueRaw"], errors="coerce")
+                if "marketValueRaw" in df.columns
+                else float("nan")
             ),
         }
     )
@@ -444,29 +479,36 @@ def get_us_listing() -> pd.DataFrame:
         return _empty_us_listing()
 
     df = pd.concat(frames, ignore_index=True)
-    if "ReutersCode" not in df.columns:
-        df["ReutersCode"] = ""
+    for column in ("ReutersCode", "Close", "Marcap", "Stocks"):
+        if column not in df.columns:
+            df[column] = "" if column == "ReutersCode" else float("nan")
     df["ReutersCode"] = df["ReutersCode"].fillna("").astype(str).str.strip()
     df["Code"] = df["Code"].astype(str).str.upper().str.strip()
 
-    # S&P500 rows come from Wikipedia and have no Reuters code; borrow it from
-    # the matching NASDAQ/NYSE row before dropping duplicates.
-    reuters_map = (
-        df.loc[df["ReutersCode"].ne(""), ["Code", "ReutersCode"]]
-        .drop_duplicates("Code")
-        .set_index("Code")["ReutersCode"]
-    )
-    df = df.drop_duplicates("Code").copy()
-    missing = df["ReutersCode"].eq("")
-    if missing.any() and not reuters_map.empty:
-        df.loc[missing, "ReutersCode"] = (
-            df.loc[missing, "Code"].map(reuters_map).fillna("")
+    # S&P500 rows come from Wikipedia and carry no Naver code or market cap;
+    # borrow those values from the matching NASDAQ/NYSE row before de-duping.
+    fill_maps: dict[str, pd.Series] = {}
+    for column in ("ReutersCode", "Close", "Marcap"):
+        valid = df[column].notna()
+        if column == "ReutersCode":
+            valid = valid & df[column].ne("")
+        fill_maps[column] = (
+            df.loc[valid, ["Code", column]]
+            .drop_duplicates("Code")
+            .set_index("Code")[column]
         )
+    df = df.drop_duplicates("Code").copy()
+    for column, mapping in fill_maps.items():
+        missing = (
+            df[column].astype(str).str.strip().eq("")
+            if column == "ReutersCode"
+            else df[column].isna()
+        )
+        if missing.any() and not mapping.empty:
+            df.loc[missing, column] = df.loc[missing, "Code"].map(mapping)
 
     df["Name"] = df["Name"].astype(str).str.strip()
     df["Industry"] = df.get("Industry", "").fillna("").astype(str)
-    df["Close"] = float("nan")
-    df["Marcap"] = float("nan")
     df["Stocks"] = float("nan")
     result = (
         df[
@@ -489,6 +531,53 @@ def get_us_listing() -> pd.DataFrame:
     )
     result.attrs["listing_failed_markets"] = list(snapshot_used or failed)
     return result
+
+
+def fetch_buffett_history(region: str) -> pd.DataFrame:
+    """Annual market-cap/GDP history (%) from the World Bank."""
+    country = "USA" if str(region).upper() == "US" else "KOR"
+    try:
+        payload = _get_json(WORLD_BANK_MARCAP_URL.format(country=country))
+    except Exception:
+        return pd.DataFrame(columns=["year", "ratio"])
+    rows = payload[1] if isinstance(payload, list) and len(payload) > 1 else []
+    points: list[tuple[int, float]] = []
+    for row in rows:
+        value = row.get("value")
+        if value is None:
+            continue
+        try:
+            points.append((int(row.get("date")), float(value)))
+        except (TypeError, ValueError):
+            continue
+    if not points:
+        return pd.DataFrame(columns=["year", "ratio"])
+    return (
+        pd.DataFrame(points, columns=["year", "ratio"])
+        .sort_values("year")
+        .reset_index(drop=True)
+    )
+
+
+def fetch_nominal_gdp(region: str) -> tuple[float, int]:
+    """Latest annual nominal GDP in local currency (World Bank, no key)."""
+    country = "USA" if str(region).upper() == "US" else "KOR"
+    try:
+        payload = _get_json(WORLD_BANK_GDP_URL.format(country=country))
+    except Exception:
+        return float("nan"), 0
+    rows = payload[1] if isinstance(payload, list) and len(payload) > 1 else []
+    for row in sorted(
+        rows, key=lambda item: str(item.get("date") or ""), reverse=True
+    ):
+        value = row.get("value")
+        if value is None:
+            continue
+        try:
+            return float(value), int(row.get("date"))
+        except (TypeError, ValueError):
+            continue
+    return float("nan"), 0
 
 
 def search_stocks(listing: pd.DataFrame, query: str, limit: int = 50) -> pd.DataFrame:
