@@ -306,6 +306,35 @@ def _latest_any(frames: list[pd.DataFrame], column: str) -> float:
     return float("nan")
 
 
+def _status_multiple(value: float, reason: str) -> tuple[str, str]:
+    """Format a multiple, or N/M with the reason it is unavailable."""
+    if value is None or pd.isna(value):
+        return "N/M", reason
+    return fmt_multiple(value), ""
+
+
+def alternative_multiples(
+    bundle: ds.StockBundle, defaults: dict[str, float]
+) -> list[tuple[str, str]]:
+    """P/S, EV/Sales and P/A values used when PER/PBR/EV/EBITDA are unavailable."""
+    market_cap = bundle.profile.market_cap
+    if pd.isna(market_cap) or market_cap <= 0:
+        return []
+    revenue = defaults.get("revenue", float("nan"))
+    net_debt = defaults.get("net_debt", float("nan"))
+    total_assets = _latest_any([bundle.quarterly, bundle.annual], "TotalAssets")
+    values: list[tuple[str, str]] = []
+    if pd.notna(revenue) and revenue > 0:
+        values.append(("P/S", fmt_multiple(market_cap / revenue)))
+        if pd.notna(net_debt):
+            values.append(
+                ("EV/Sales", fmt_multiple((market_cap + net_debt) / revenue))
+            )
+    if pd.notna(total_assets) and total_assets > 0:
+        values.append(("P/A", fmt_multiple(market_cap / total_assets)))
+    return values
+
+
 def _series(df: pd.DataFrame | None, column: str) -> pd.Series:
     if df is None or df.empty or column not in df.columns:
         return pd.Series(dtype=float)
@@ -1468,14 +1497,54 @@ def render_dashboard(bundle: ds.StockBundle) -> None:
 
     pegr, pegr_growth, pegr_basis = compute_pegr(bundle, per)
 
+    eps = bundle.metrics.get("eps", float("nan"))
+    bps = bundle.metrics.get("bps", float("nan"))
+    per_reason = (
+        "EPS가 0 이하(적자)라 PER을 계산할 수 없습니다."
+        if pd.notna(eps) and eps <= 0
+        else (
+            "현재가 데이터가 없어 PER을 계산할 수 없습니다."
+            if pd.isna(profile.price) or profile.price <= 0
+            else "EPS 데이터가 없어 PER을 계산할 수 없습니다."
+        )
+    )
+    pbr_reason = (
+        "자기자본이 0 이하(자본잠식)라 PBR을 계산할 수 없습니다."
+        if pd.notna(bps) and bps <= 0
+        else (
+            "현재가 데이터가 없어 PBR을 계산할 수 없습니다."
+            if pd.isna(profile.price) or profile.price <= 0
+            else "BPS 데이터가 없어 PBR을 계산할 수 없습니다."
+        )
+    )
+    per_text, per_help = _status_multiple(per, per_reason)
+    pbr_text, pbr_help = _status_multiple(pbr, pbr_reason)
+
     columns = st.columns(6)
     columns[0].metric("현재가", fmt_price(profile.price), delta=fmt_pct(change_pct, signed=True), border=True)
     columns[1].metric("시가총액", fmt_market_cap(profile.market_cap), border=True)
-    columns[2].metric("PER", fmt_multiple(per), border=True)
-    columns[3].metric("PBR", fmt_multiple(pbr), border=True)
+    columns[2].metric("PER", per_text, help=per_help or None, border=True)
+    columns[3].metric("PBR", pbr_text, help=pbr_help or None, border=True)
     columns[4].metric("ROE", fmt_pct(defaults["roe"]), border=True)
     columns[5].metric("배당수익률", fmt_pct(bundle.metrics.get("dividend_yield", float("nan"))), border=True)
     st.caption(f"주가 기준일: {price_date} · PER/PBR은 최근 EPS/BPS 기준으로 재계산")
+
+    needed = set()
+    if pd.isna(per):
+        needed.update({"P/S", "EV/Sales"})
+    if pd.isna(pbr):
+        needed.update({"P/S", "P/A"})
+    if needed:
+        fallbacks = [
+            (label, value)
+            for label, value in alternative_multiples(bundle, defaults)
+            if label in needed
+        ]
+        if fallbacks:
+            st.caption(
+                "PER/PBR 대체 지표: "
+                + " · ".join(f"{label} {value}" for label, value in fallbacks)
+            )
 
     st.divider()
     render_buffett_indicator(profile.market)
@@ -1511,7 +1580,7 @@ def render_dashboard(bundle: ds.StockBundle) -> None:
         )
         render_metric_card(
             "PEGR",
-            f"{pegr:,.2f}" if pd.notna(pegr) else "-",
+            f"{pegr:,.2f}" if pd.notna(pegr) else "N/M",
             color=_heat_color(pegr, 1.0, 1.0),
             note=pegr_note,
             accent=pd.notna(pegr),
@@ -1629,15 +1698,30 @@ def render_dashboard(bundle: ds.StockBundle) -> None:
     ]
     rim_book_value = defaults.get("rim_book_value", float("nan"))
     rim_unavailable = pd.notna(rim_book_value) and rim_book_value <= 0
+    ev_ebitda_base = defaults.get("consensus_ebitda", float("nan"))
+    if pd.isna(ev_ebitda_base) or ev_ebitda_base <= 0:
+        ev_ebitda_base = defaults.get("ebitda_ltm", float("nan"))
+
     for column, (label, result, note) in zip(columns, cards):
         if result is None:
-            help_text = (
-                "자기자본이 음수여서 RIM을 계산할 수 없습니다. "
-                "DCF 또는 EV/EBITDA를 사용하세요."
-                if label == "RIM" and rim_unavailable
-                else "기초 데이터가 부족합니다."
-            )
-            column.metric(label, "-", help=help_text, border=True)
+            if label == "RIM" and rim_unavailable:
+                help_text = (
+                    "자기자본이 음수여서 RIM을 계산할 수 없습니다. "
+                    "DCF 또는 EV/EBITDA를 사용하세요."
+                )
+            elif label == "EV/EBITDA":
+                if pd.isna(ev_ebitda_base) or ev_ebitda_base <= 0:
+                    help_text = (
+                        "EBITDA가 0 이하(적자)라 EV/EBITDA를 계산할 수 없습니다. "
+                        "EV/Sales·P/S를 참고하세요."
+                    )
+                elif pd.isna(defaults.get("shares")) or defaults["shares"] <= 0:
+                    help_text = "발행주식수 데이터가 없어 주당 가치를 계산할 수 없습니다."
+                else:
+                    help_text = "기초 데이터가 부족합니다."
+            else:
+                help_text = "기초 데이터가 부족합니다."
+            column.metric(label, "N/M", help=help_text, border=True)
         else:
             column.metric(
                 label,
@@ -1645,6 +1729,21 @@ def render_dashboard(bundle: ds.StockBundle) -> None:
                 delta=fmt_pct(val.upside(result.value_per_share, profile.price), signed=True),
                 help=note,
                 border=True,
+            )
+
+    if ev_result is None:
+        fallbacks = [
+            (fallback_label, fallback_value)
+            for fallback_label, fallback_value in alternative_multiples(bundle, defaults)
+            if fallback_label in {"EV/Sales", "P/S"}
+        ]
+        if fallbacks:
+            st.caption(
+                "EV/EBITDA 대체 지표: "
+                + " · ".join(
+                    f"{fallback_label} {fallback_value}"
+                    for fallback_label, fallback_value in fallbacks
+                )
             )
 
     if bundle.annual is None or bundle.annual.empty:
@@ -3982,6 +4081,7 @@ def render_methodology() -> None:
             "EV/EBITDA",
             "버핏 지수",
             "PEGR",
+            "N/M·대체 지표",
             "공통 지표",
             "가정과 한계",
         ]
@@ -4961,9 +5061,88 @@ PEGR은 **PER을 EPS 성장률로 나눈 값**입니다. "이익 성장 속도�
         )
 
     # ------------------------------------------------------------------
-    # Common metrics
+    # N/M and alternatives
     # ------------------------------------------------------------------
     with tabs[10]:
+        st.subheader("N/M · 대체 지표 가이드")
+        st.markdown(
+            """
+밸류에이션 지표는 이익·자본·현금흐름이 음수이거나 데이터가 없으면 계산할 수 없습니다.
+이 앱은 `-` 대신 **N/M**과 사유를 표시하고, 가능한 경우 대체 지표를 함께 보여줍니다.
+
+**1) 왜 안 나오는지 표시하기**
+
+| 지표 | 표시 불가 조건 | 카드 표시 | 사유 예시 |
+| --- | --- | --- | --- |
+| PER | EPS ≤ 0 또는 EPS 없음 | N/M | EPS가 0 이하(적자) |
+| PBR | BPS ≤ 0 또는 BPS 없음 | N/M | 자기자본이 0 이하(자본잠식) |
+| EV/EBITDA | EBITDA ≤ 0 또는 주식수 없음 | N/M | EBITDA가 0 이하(EBITDA 적자) |
+| PEGR | PER 없음 또는 성장률 ≤ 0 | N/M | 성장률 0 이하·데이터 부족 |
+
+카드에 마우스를 올리면 계산 불가 사유가 tooltip으로 표시됩니다. 데이터 누락과
+계산 불가는 구분하며, `현재가 데이터가 없어…`, `발행주식수 데이터가 없어…`처럼
+원인을 함께 안내합니다.
+
+**2) 대체 지표를 자동으로 보여주기**
+
+| 상황 | 대체 지표 | 계산식 |
+| --- | --- | --- |
+| PER 불가 (적자) | P/S, EV/Sales | 시가총액 ÷ 매출, 기업가치 ÷ 매출 |
+| PBR 불가 (자본잠식) | P/S, P/A | 시가총액 ÷ 매출, 시가총액 ÷ 총자산 |
+| EV/EBITDA 불가 | P/S, EV/Sales | 시가총액 ÷ 매출, 기업가치 ÷ 매출 |
+
+대체 지표는 카드 아래 caption으로 표시됩니다. 예: `P/S 0.9배 · EV/Sales 0.8배`
+
+**3) 데이터 보완 로직**
+
+| 지표 | 보완 방법 |
+| --- | --- |
+| PBR | BPS가 없으면 최근 자기자본 ÷ 발행주식수로 계산. 무형자산이 크면 P/TBV를 보조로 사용 |
+| EV/EBITDA | EBITDA가 없으면 영업이익 + 감가상각비로 계산. LTM 4개 분기 합산, 3년 평균·정상화 EBITDA 선택 |
+| 공통 | 순차입금은 총부채 − 현금. 주식수가 없으면 per-share 값 대신 배수만 표시 |
+
+현재 앱에 적용된 보완:
+- BPS 누락 시 자기자본 ÷ 주식수
+- EBITDA 누락 시 영업이익 + 감가상각비
+- LTM EBITDA와 3년 평균 EBITDA 제공
+- EV/EBITDA의 정상화 EBITDA 선택·수동 입력
+
+향후 확장 예정:
+- 정상화 BPS 수동 보정
+- Forward PBR·Forward EV/EBITDA
+- P/TBV·EV/EBIT 정식 지원
+
+**4) 업종 적합성 판단**
+
+| 업종 | 적합한 지표 | 부적합한 지표 |
+| --- | --- | --- |
+| 은행·보험·증권 | PBR, RIM, DDM | EV/EBITDA |
+| 리츠·부동산 | P/FFO, NAV, PBR | EV/EBITDA(보조) |
+| 바이오·초기 성장 | EV/Sales, 시나리오 DCF | PER, EV/EBITDA |
+| 경기민감·장치산업 | 정상화 EV/EBITDA, PBR | 정점 EBITDA 기준 배수 |
+| 자본잠식 기업 | P/S, P/A, EV/Sales, DCF | PBR, RIM |
+
+은행·보험은 EV/EBITDA가 구조적으로 의미가 없으므로 `N/M · 금융업 부적합`으로
+표시하는 것이 적절합니다. 현재 앱은 N/M 사유와 대체 지표를 표시하며, 업종 부적합
+자동 플래그는 향후 적용 예정입니다.
+
+**요약**
+
+- `-` 대신 **N/M + 사유**로 왜 계산되지 않는지 보여줍니다.
+- 적자·자본잠식·EBITDA 적자 기업에는 **P/S·EV/Sales·P/A**를 함께 제시합니다.
+- BPS·EBITDA는 재무제표에서 파생 계산해 최대한 채웁니다.
+- 업종에 따라 원래 적합하지 않은 지표는 다른 모델로 안내합니다.
+"""
+        )
+        st.info(
+            "N/M은 데이터 오류가 아니라 '이 지표로는 해석할 수 없다'는 의미입니다. "
+            "대체 지표와 DCF·RIM·EV/EBITDA를 함께 확인하세요."
+        )
+
+    # ------------------------------------------------------------------
+    # Common metrics
+    # ------------------------------------------------------------------
+    with tabs[11]:
         st.subheader("공통 지표")
         st.markdown(
             """
@@ -5005,7 +5184,7 @@ PEGR은 **PER을 EPS 성장률로 나눈 값**입니다. "이익 성장 속도�
     # ------------------------------------------------------------------
     # Assumptions and limitations
     # ------------------------------------------------------------------
-    with tabs[11]:
+    with tabs[12]:
         st.subheader("가정과 한계")
         st.markdown(
             """
