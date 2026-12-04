@@ -22,6 +22,36 @@ import valuation as val
 
 st.set_page_config(page_title="Stock Valuation", page_icon="📈", layout="wide")
 
+# Match native metric typography to the custom Buffett/PEGR cards and let long
+# values wrap instead of being clipped in narrow columns.
+st.markdown(
+    """
+    <style>
+    [data-testid="stMetricValue"] {
+        font-size: 1.75rem;
+        line-height: 1.25;
+        overflow: visible;
+        white-space: normal;
+        overflow-wrap: anywhere;
+    }
+    [data-testid="stMetricValue"] > div {
+        overflow: visible !important;
+        white-space: normal !important;
+        text-overflow: clip !important;
+        overflow-wrap: anywhere;
+    }
+    [data-testid="stMetricValue"] p {
+        white-space: normal !important;
+        overflow-wrap: anywhere;
+    }
+    [data-testid="stMetricLabel"] {
+        font-size: 0.82rem;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
 CURRENT_YEAR = pd.Timestamp.today().year
 
 
@@ -313,14 +343,111 @@ def _status_multiple(value: float, reason: str) -> tuple[str, str]:
     return fmt_multiple(value), ""
 
 
+FINANCIAL_KEYWORDS = (
+    "은행", "보험", "증권", "금융", "bank", "insurance", "financial",
+    "capital markets", "asset management",
+)
+REIT_KEYWORDS = ("리츠", "부동산", "reit", "real estate")
+BIOTECH_KEYWORDS = (
+    "바이오", "제약", "biotech", "biotechnology", "pharmaceutical", "drug",
+)
+CYCLICAL_KEYWORDS = (
+    "반도체", "화학", "철강", "조선", "해운", "정유", "semiconductor",
+    "chemical", "steel", "shipbuilding", "shipping", "oil", "gas", "materials",
+)
+
+
+def classify_industry(industry: str) -> str:
+    """Map a free-text industry label to a broad valuation regime."""
+    text = str(industry or "").lower()
+    if any(keyword in text for keyword in FINANCIAL_KEYWORDS):
+        return "financial"
+    if any(keyword in text for keyword in REIT_KEYWORDS):
+        return "reit"
+    if any(keyword in text for keyword in BIOTECH_KEYWORDS):
+        return "biotech"
+    if any(keyword in text for keyword in CYCLICAL_KEYWORDS):
+        return "cyclical"
+    return "other"
+
+
+def tangible_equity(
+    bundle: ds.StockBundle, defaults: dict[str, float]
+) -> float:
+    """Book equity excluding goodwill and other intangibles."""
+    equity = defaults.get("equity", float("nan"))
+    if pd.isna(equity):
+        return float("nan")
+    intangibles = _latest_any(
+        [bundle.quarterly, bundle.annual], "GoodwillAndOtherIntangibleAssets"
+    )
+    if pd.isna(intangibles):
+        parts = [
+            value
+            for value in (
+                _latest_any([bundle.quarterly, bundle.annual], "Goodwill"),
+                _latest_any([bundle.quarterly, bundle.annual], "IntangibleAssets"),
+            )
+            if pd.notna(value)
+        ]
+        intangibles = sum(parts) if parts else 0.0
+    return float(equity) - float(intangibles)
+
+
+def ddm_reference(
+    bundle: ds.StockBundle, defaults: dict[str, float]
+) -> tuple[float, str]:
+    """Simple Gordon DDM value for dividend-paying financials."""
+    dividend = bundle.metrics.get("dividend", float("nan"))
+    ke = defaults.get("ke", float("nan"))
+    growth = defaults.get("terminal_growth", float("nan"))
+    if (
+        pd.notna(dividend)
+        and dividend > 0
+        and pd.notna(ke)
+        and pd.notna(growth)
+        and ke > growth
+    ):
+        value = float(dividend) * (1 + growth) / (ke - growth)
+        return value, f"Ke {ke * 100:.1f}% · g {growth * 100:.1f}%"
+    return float("nan"), ""
+
+
+def forward_metrics(
+    bundle: ds.StockBundle, defaults: dict[str, float], price: float
+) -> tuple[int, list[tuple[str, float]]]:
+    """Forward PER/PBR/EV-EBITDA using the current-year consensus."""
+    year = int(defaults.get("base_year", CURRENT_YEAR))
+    eps = defaults.get("consensus_eps", float("nan"))
+    bps = defaults.get("consensus_bps", float("nan"))
+    ebitda = defaults.get("consensus_ebitda", float("nan"))
+    net_debt = defaults.get("net_debt", float("nan"))
+    market_cap = bundle.profile.market_cap
+    rows: list[tuple[str, float]] = []
+    if pd.notna(price) and price > 0 and pd.notna(eps) and eps > 0:
+        rows.append(("PER", price / eps))
+    if pd.notna(price) and price > 0 and pd.notna(bps) and bps > 0:
+        rows.append(("PBR", price / bps))
+    if (
+        pd.notna(market_cap)
+        and market_cap > 0
+        and pd.notna(net_debt)
+        and pd.notna(ebitda)
+        and ebitda > 0
+    ):
+        rows.append(("EV/EBITDA", (market_cap + net_debt) / ebitda))
+    return year, rows
+
+
 def alternative_multiples(
     bundle: ds.StockBundle, defaults: dict[str, float]
 ) -> list[tuple[str, str]]:
-    """P/S, EV/Sales and P/A values used when PER/PBR/EV/EBITDA are unavailable."""
+    """Fallback multiples used when PER/PBR/EV/EBITDA are unavailable."""
     market_cap = bundle.profile.market_cap
     if pd.isna(market_cap) or market_cap <= 0:
         return []
     revenue = defaults.get("revenue", float("nan"))
+    ebit = defaults.get("ebit", float("nan"))
     net_debt = defaults.get("net_debt", float("nan"))
     total_assets = _latest_any([bundle.quarterly, bundle.annual], "TotalAssets")
     values: list[tuple[str, str]] = []
@@ -332,7 +459,66 @@ def alternative_multiples(
             )
     if pd.notna(total_assets) and total_assets > 0:
         values.append(("P/A", fmt_multiple(market_cap / total_assets)))
+    if pd.notna(ebit) and ebit > 0 and pd.notna(net_debt):
+        values.append(("EV/EBIT", fmt_multiple((market_cap + net_debt) / ebit)))
+    tangible = tangible_equity(bundle, defaults)
+    if pd.notna(tangible) and tangible > 0:
+        values.append(("P/TBV", fmt_multiple(market_cap / tangible)))
     return values
+
+
+ALTERNATIVE_HELP = {
+    "P/S": "시가총액 ÷ 매출. 적자·저마진 기업의 상대가치 참고 지표",
+    "EV/Sales": "(시가총액 + 순차입금) ÷ 매출. EBITDA가 음수일 때 유용",
+    "P/A": "시가총액 ÷ 총자산. 자본잠식 기업의 자산 대비 평가",
+    "EV/EBIT": "(시가총액 + 순차입금) ÷ 영업이익. EBITDA 대신 EBIT 기준",
+    "P/TBV": "시가총액 ÷ 유형자본(자기자본 − 무형자산). 무형자산이 큰 기업 보조",
+}
+PER_ALT_REASONS = {
+    "P/S": "EPS 적자 → PER 대신 매출 기준",
+    "EV/Sales": "이익 적자 → PER 대신 기업가치/매출 기준",
+}
+PBR_ALT_REASONS = {
+    "P/S": "자본잠식 → PBR 대신 매출 기준",
+    "P/A": "자본잠식 → PBR 대신 총자산 기준",
+    "P/TBV": "무형자산 제외 유형자본 기준",
+}
+EV_ALT_REASONS = {
+    "P/S": "EBITDA 적자 → EV/EBITDA 대신 매출 기준",
+    "EV/Sales": "EBITDA 적자 → 기업가치/매출 기준",
+    "EV/EBIT": "EBITDA 음수 → EBIT 기준",
+}
+
+
+def render_alternative_metrics(
+    values: list[tuple[str, str]],
+    title: str,
+    reasons: dict[str, str] | None = None,
+) -> None:
+    """Show fallback multiples with the reason they replace the primary metric."""
+    if not values:
+        return
+    reasons = reasons or {}
+    st.caption(title)
+    columns = st.columns(len(values))
+    for column, (label, value) in zip(columns, values):
+        reason = reasons.get(label, "대체 밸류에이션 지표")
+        column.metric(
+            label,
+            value,
+            help=f"{reason} · {ALTERNATIVE_HELP.get(label, '')}",
+        )
+        column.caption(reason)
+    with st.expander("대체 지표 계산식 보기"):
+        rows = [
+            f"| {label} | {reasons.get(label, '-')} | "
+            f"{ALTERNATIVE_HELP.get(label, '-')} |"
+            for label, _ in values
+        ]
+        st.markdown(
+            "| 지표 | 대체 이유 | 계산식 |\n| --- | --- | --- |\n"
+            + "\n".join(rows)
+        )
 
 
 def _series(df: pd.DataFrame | None, column: str) -> pd.Series:
@@ -538,6 +724,24 @@ def compute_defaults(bundle: ds.StockBundle) -> dict[str, float]:
 
     ebitda_series = _series(annual, "EBITDA").dropna().sort_index().tail(3)
     ebitda_3y = float(ebitda_series.mean()) if len(ebitda_series) >= 2 else ebitda
+
+    # 5-year mid-cycle EBITDA: average margin applied to current revenue.
+    ebitda_margins: list[float] = []
+    if annual is not None and not annual.empty:
+        for _, row in annual.tail(5).iterrows():
+            past_revenue = row.get("TotalRevenue")
+            past_ebitda = row.get("EBITDA")
+            if (
+                pd.notna(past_revenue)
+                and past_revenue > 0
+                and pd.notna(past_ebitda)
+            ):
+                ebitda_margins.append((past_ebitda / past_revenue, past_ebitda))
+    if len(ebitda_margins) >= 2:
+        midcycle_margin = float(np.mean([item[0] for item in ebitda_margins]))
+        ebitda_midcycle = midcycle_margin * revenue if pd.notna(revenue) else ebitda_3y
+    else:
+        ebitda_midcycle = ebitda_3y
 
     # --- ROE / payout ----------------------------------------------------
     equity_series = _series(annual, "StockholdersEquity").dropna().sort_index()
@@ -772,6 +976,7 @@ def compute_defaults(bundle: ds.StockBundle) -> dict[str, float]:
         "ebitda": ebitda,
         "ebitda_ltm": ebitda_ltm,
         "ebitda_3y": ebitda_3y,
+        "ebitda_midcycle": ebitda_midcycle,
         "depreciation": depreciation,
         "capex": capex,
         "equity": equity,
@@ -1039,21 +1244,33 @@ def render_valuation_history(bundle: ds.StockBundle, years: int = 5) -> None:
 
     st.subheader(f"밸류에이션 추이 (최근 {years}년)")
     st.caption(
-        "PER = 주가 ÷ 최근 4개 분기 EPS, PBR = 주가 ÷ 최근 분기 BPS입니다. "
-        "실적 발표 시점(연간 90일, 분기 45일 후)에 계단식으로 반영합니다."
+        "PER = 주가 ÷ 최근 4개 분기 EPS, PBR = 주가 ÷ 최근 분기 BPS, "
+        "P/S = 주가 ÷ 주당 매출입니다. 실적 발표 시점(연간 90일, 분기 45일 후)에 "
+        "계단식으로 반영합니다."
     )
 
-    specs = [("PER", "#2E86DE"), ("PBR", "#27AE60")]
+    per_available = "PER" in history.columns and history["PER"].notna().any()
+    if per_available:
+        specs = [("PER", "#2E86DE"), ("PBR", "#27AE60")]
+    else:
+        eps = bundle.metrics.get("eps", float("nan"))
+        st.info(
+            f"PER 이력 없음 — 최근 {years}년 EPS가 모두 0 이하(적자)입니다. "
+            f"현재 EPS {fmt_price(eps)} · 적자 기업은 PBR·P/S를 참고하세요."
+        )
+        specs = [("PBR", "#27AE60"), ("PS", "#8E44AD")]
+
     columns = st.columns(2)
     for column, (key, color) in zip(columns, specs):
         with column:
+            label = "P/S" if key == "PS" else key
             series = (
                 history[key].dropna()
                 if key in history.columns
                 else pd.Series(dtype=float)
             )
             if series.empty:
-                st.info(f"{key} 이력을 계산할 수 없습니다.")
+                st.info(f"{label} 이력을 계산할 수 없습니다.")
                 continue
 
             average = float(series.mean())
@@ -1064,7 +1281,7 @@ def render_valuation_history(bundle: ds.StockBundle, years: int = 5) -> None:
                     x=series.index,
                     y=series.values,
                     mode="lines",
-                    name=key,
+                    name=label,
                     line=dict(color=color, width=1.8),
                 )
             )
@@ -1079,10 +1296,13 @@ def render_valuation_history(bundle: ds.StockBundle, years: int = 5) -> None:
                 height=300,
                 margin=dict(l=10, r=10, t=30, b=10),
                 hovermode="x unified",
-                yaxis_title=f"{key}(배)",
-                yaxis=dict(range=[0, _valuation_axis_upper(series)]),
+                yaxis_title=f"{label}(배)",
                 showlegend=False,
             )
+            if key == "PS":
+                figure.update_yaxes(type="log")
+            else:
+                figure.update_yaxes(range=[0, _valuation_axis_upper(series)])
             st.plotly_chart(
                 figure,
                 width="stretch",
@@ -1530,10 +1750,13 @@ def render_dashboard(bundle: ds.StockBundle) -> None:
     st.caption(f"주가 기준일: {price_date} · PER/PBR은 최근 EPS/BPS 기준으로 재계산")
 
     needed = set()
+    reasons: dict[str, str] = {}
     if pd.isna(per):
         needed.update({"P/S", "EV/Sales"})
+        reasons.update(PER_ALT_REASONS)
     if pd.isna(pbr):
         needed.update({"P/S", "P/A"})
+        reasons.update(PBR_ALT_REASONS)
     if needed:
         fallbacks = [
             (label, value)
@@ -1541,43 +1764,66 @@ def render_dashboard(bundle: ds.StockBundle) -> None:
             if label in needed
         ]
         if fallbacks:
-            st.caption(
-                "PER/PBR 대체 지표: "
-                + " · ".join(f"{label} {value}" for label, value in fallbacks)
+            render_alternative_metrics(
+                fallbacks, "PER/PBR 대체 지표", reasons
             )
+
+    forward_year, forward_rows = forward_metrics(bundle, defaults, profile.price)
+    if forward_rows:
+        st.caption(
+            f"{forward_year}E 포워드: "
+            + " · ".join(
+                f"{label} {fmt_multiple(value)}" for label, value in forward_rows
+            )
+        )
 
     st.divider()
     render_buffett_indicator(profile.market)
     st.divider()
-    left, right = st.columns([2.2, 1])
-    with left:
-        st.subheader("주가 추이")
-        render_price_chart(prices)
-    with right:
-        st.subheader("투자 지표")
-        st.metric("52주 최고", fmt_price(profile.high_52w))
-        st.metric("52주 최저", fmt_price(profile.low_52w))
-        st.metric("EPS", fmt_price(bundle.metrics.get("eps", float("nan"))))
-        st.metric("BPS", fmt_price(bundle.metrics.get("bps", float("nan"))))
-        st.metric("주당배당금", fmt_price(bundle.metrics.get("dividend", float("nan"))))
-        st.metric("발행주식수", f"{profile.shares / 1e6:,.1f}백만주" if pd.notna(profile.shares) else "-")
-        st.metric(
-            "동일 업종 PER",
-            fmt_multiple(getattr(bundle, "industry_per", float("nan"))),
-        )
-        st.caption(
-            "동일 업종 피어 PER 중앙값"
-            + (
-                f" · {profile.industry}"
-                if getattr(profile, "industry", "")
-                else ""
-            )
-        )
-        pegr_note = (
-            f"기준 1.0 · 성장률 {pegr_growth * 100:.1f}% · {pegr_basis}"
-            if pd.notna(pegr_growth) and pegr_basis
-            else "기준 1.0 · 성장률 0 이하 또는 데이터 부족"
-        )
+    st.subheader("주가 추이")
+    render_price_chart(prices)
+
+    st.divider()
+    st.subheader("투자 지표")
+    range_text = (
+        f"{fmt_price(profile.low_52w)} ~ {fmt_price(profile.high_52w)}"
+        if pd.notna(profile.low_52w) and pd.notna(profile.high_52w)
+        else "-"
+    )
+    first_row = st.columns([1.3, 0.78, 0.78, 0.78, 1.36], gap="small")
+    first_row[0].metric("52주 범위", range_text, border=True)
+    first_row[1].metric(
+        "EPS", fmt_price(bundle.metrics.get("eps", float("nan"))), border=True
+    )
+    first_row[2].metric(
+        "BPS", fmt_price(bundle.metrics.get("bps", float("nan"))), border=True
+    )
+    first_row[3].metric(
+        "주당배당금",
+        fmt_price(bundle.metrics.get("dividend", float("nan"))),
+        border=True,
+    )
+    first_row[4].metric(
+        "발행주식수",
+        f"{profile.shares / 1e6:,.1f}백만주" if pd.notna(profile.shares) else "-",
+        border=True,
+    )
+
+    industry_per = getattr(bundle, "industry_per", float("nan"))
+    industry_pbr = getattr(bundle, "industry_pbr", float("nan"))
+    second_row = st.columns(3)
+    second_row[0].metric(
+        "동일 업종 PER", fmt_multiple(industry_per), border=True
+    )
+    second_row[1].metric(
+        "동일 업종 PBR", fmt_multiple(industry_pbr), border=True
+    )
+    pegr_note = (
+        f"기준 1.0 · 성장률 {pegr_growth * 100:.1f}% · {pegr_basis}"
+        if pd.notna(pegr_growth) and pegr_basis
+        else "기준 1.0 · 성장률 0 이하 또는 데이터 부족"
+    )
+    with second_row[2]:
         render_metric_card(
             "PEGR",
             f"{pegr:,.2f}" if pd.notna(pegr) else "N/M",
@@ -1585,7 +1831,38 @@ def render_dashboard(bundle: ds.StockBundle) -> None:
             note=pegr_note,
             accent=pd.notna(pegr),
         )
-        st.caption("색상: 파랑 = 1 미만 · 검정 = 1 부근 · 빨강 = 1 초과")
+    st.caption("색상: 파랑 = 1 미만 · 검정 = 1 부근 · 빨강 = 1 초과")
+
+    references: list[str] = []
+    if pd.notna(industry_per) and pd.notna(eps) and eps > 0:
+        references.append(f"PER {fmt_price(industry_per * eps)}")
+    if pd.notna(industry_pbr) and pd.notna(bps) and bps > 0:
+        references.append(f"PBR {fmt_price(industry_pbr * bps)}")
+    if references:
+        st.caption("피어 상대가치 참고: " + " · ".join(references))
+    st.caption(
+        "동일 업종 피어 PER·PBR 중앙값"
+        + (
+            f" · {profile.industry}"
+            if getattr(profile, "industry", "")
+            else ""
+        )
+    )
+
+    with st.expander("정상화 BPS로 PBR 보기"):
+        base_bps = float(bps) if pd.notna(bps) and bps > 0 else 0.0
+        normalized_bps = st.number_input(
+            "정상화 BPS",
+            min_value=0.0,
+            value=base_bps,
+            step=0.1 if _usd() else 100.0,
+            key=f"normalized_bps_{profile.code}",
+        )
+        if normalized_bps > 0 and pd.notna(profile.price):
+            st.metric(
+                "정상화 PBR",
+                fmt_multiple(profile.price / normalized_bps),
+            )
 
     st.divider()
     render_valuation_history(bundle)
@@ -1703,14 +1980,24 @@ def render_dashboard(bundle: ds.StockBundle) -> None:
         ev_ebitda_base = defaults.get("ebitda_ltm", float("nan"))
 
     for column, (label, result, note) in zip(columns, cards):
-        if result is None:
+        result_value = (
+            getattr(result, "value_per_share", float("nan"))
+            if result is not None
+            else float("nan")
+        )
+        if result is None or pd.isna(result_value):
             if label == "RIM" and rim_unavailable:
                 help_text = (
                     "자기자본이 음수여서 RIM을 계산할 수 없습니다. "
                     "DCF 또는 EV/EBITDA를 사용하세요."
                 )
             elif label == "EV/EBITDA":
-                if pd.isna(ev_ebitda_base) or ev_ebitda_base <= 0:
+                if pd.isna(ev_ebitda_base):
+                    help_text = (
+                        "EBITDA 데이터가 없어 EV/EBITDA를 계산할 수 없습니다. "
+                        "EV/Sales·P/S를 참고하세요."
+                    )
+                elif ev_ebitda_base <= 0:
                     help_text = (
                         "EBITDA가 0 이하(적자)라 EV/EBITDA를 계산할 수 없습니다. "
                         "EV/Sales·P/S를 참고하세요."
@@ -1725,8 +2012,8 @@ def render_dashboard(bundle: ds.StockBundle) -> None:
         else:
             column.metric(
                 label,
-                fmt_price(result.value_per_share),
-                delta=fmt_pct(val.upside(result.value_per_share, profile.price), signed=True),
+                fmt_price(result_value),
+                delta=fmt_pct(val.upside(result_value, profile.price), signed=True),
                 help=note,
                 border=True,
             )
@@ -1738,13 +2025,31 @@ def render_dashboard(bundle: ds.StockBundle) -> None:
             if fallback_label in {"EV/Sales", "P/S"}
         ]
         if fallbacks:
-            st.caption(
-                "EV/EBITDA 대체 지표: "
-                + " · ".join(
-                    f"{fallback_label} {fallback_value}"
-                    for fallback_label, fallback_value in fallbacks
-                )
+            render_alternative_metrics(
+                fallbacks, "EV/EBITDA 대체 지표", EV_ALT_REASONS
             )
+
+    sector = classify_industry(profile.industry)
+    if sector == "financial":
+        st.warning(
+            "금융업은 EV/EBITDA보다 PBR·RIM·DDM이 적합합니다. "
+            "EV/EBITDA는 참고용으로만 보세요."
+        )
+        ddm_value, ddm_note = ddm_reference(bundle, defaults)
+        if pd.notna(ddm_value):
+            st.metric(
+                "DDM 참고가",
+                fmt_price(ddm_value),
+                help=f"Gordon DDM · {ddm_note}",
+            )
+    elif sector == "biotech":
+        st.caption(
+            "바이오·초기 성장주는 PER·EV/EBITDA보다 EV/Sales·시나리오 DCF가 적합합니다."
+        )
+    elif sector == "cyclical":
+        st.caption(
+            "경기민감 업종은 정점 EBITDA 대신 3년 평균·5년 mid-cycle EBITDA를 사용하세요."
+        )
 
     if bundle.annual is None or bundle.annual.empty:
         st.warning("Yahoo Finance 상세 재무제표를 불러오지 못했습니다. 네이버 요약값과 직접 입력으로 계산합니다.")
@@ -2902,6 +3207,12 @@ def render_valuation(bundle: ds.StockBundle) -> None:
     with tab_ev:
         st.subheader("EV/EBITDA — 상대가치 평가")
         st.caption("적정주가 = (EBITDA × 목표배수 - 순차입금) ÷ 발행주식수")
+        sector = classify_industry(profile.industry)
+        if sector == "financial":
+            st.warning(
+                "금융업은 EV/EBITDA가 구조적으로 적합하지 않습니다. "
+                "PBR·RIM·DDM을 우선 사용하고, 이 화면은 참고용으로만 보세요."
+            )
 
         forecast_year = int(defaults["base_year"])
         consensus_years = defaults.get("consensus_years", {}) or {}
@@ -2917,6 +3228,7 @@ def render_valuation(bundle: ds.StockBundle) -> None:
             "LTM (최근 4개 분기)",
             "최근 연간",
             "3년 평균 (정상화)",
+            "5년 mid-cycle (정상화)",
         ]
         basis = st.radio(
             "EBITDA 기준",
@@ -2932,8 +3244,10 @@ def render_valuation(bundle: ds.StockBundle) -> None:
             ebitda_default = defaults["ebitda_ltm"]
         elif basis.startswith("최근"):
             ebitda_default = defaults["ebitda"]
-        else:
+        elif basis.startswith("3년"):
             ebitda_default = defaults["ebitda_3y"]
+        else:
+            ebitda_default = defaults["ebitda_midcycle"]
 
         left, right = st.columns(2)
         with left:
@@ -5081,36 +5395,36 @@ PEGR은 **PER을 EPS 성장률로 나눈 값**입니다. "이익 성장 속도�
 
 카드에 마우스를 올리면 계산 불가 사유가 tooltip으로 표시됩니다. 데이터 누락과
 계산 불가는 구분하며, `현재가 데이터가 없어…`, `발행주식수 데이터가 없어…`처럼
-원인을 함께 안내합니다.
+원인을 함께 안내합니다. PER 이력이 없으면 대시보드에서 **PBR·P/S 이력**을 대신 표시합니다.
 
 **2) 대체 지표를 자동으로 보여주기**
 
 | 상황 | 대체 지표 | 계산식 |
 | --- | --- | --- |
 | PER 불가 (적자) | P/S, EV/Sales | 시가총액 ÷ 매출, 기업가치 ÷ 매출 |
-| PBR 불가 (자본잠식) | P/S, P/A | 시가총액 ÷ 매출, 시가총액 ÷ 총자산 |
-| EV/EBITDA 불가 | P/S, EV/Sales | 시가총액 ÷ 매출, 기업가치 ÷ 매출 |
+| PBR 불가 (자본잠식) | P/S, P/A, P/TBV | 시가총액 ÷ 매출, 총자산, 유형자본 |
+| EV/EBITDA 불가 | P/S, EV/Sales, EV/EBIT | 매출 기준, EBIT 기준 |
 
-대체 지표는 카드 아래 caption으로 표시됩니다. 예: `P/S 0.9배 · EV/Sales 0.8배`
+대체 지표는 카드로 표시되며, 각 카드에 마우스를 올리면 계산식이 tooltip으로 표시됩니다.
+카드 아래에는 왜 대체했는지(EPS 적자·자본잠식·EBITDA 적자 등)도 함께 표시됩니다.
+`대체 지표 계산식 보기`를 펼치면 전체 설명을 확인할 수 있습니다. 예: `P/S 0.9배 · EV/Sales 0.8배`
 
 **3) 데이터 보완 로직**
 
 | 지표 | 보완 방법 |
 | --- | --- |
-| PBR | BPS가 없으면 최근 자기자본 ÷ 발행주식수로 계산. 무형자산이 크면 P/TBV를 보조로 사용 |
-| EV/EBITDA | EBITDA가 없으면 영업이익 + 감가상각비로 계산. LTM 4개 분기 합산, 3년 평균·정상화 EBITDA 선택 |
+| PBR | BPS가 없으면 최근 자기자본 ÷ 발행주식수. 무형자산을 제외한 P/TBV 병행 |
+| EV/EBITDA | EBITDA가 없으면 영업이익 + 감가상각비. LTM·3년 평균·5년 mid-cycle 선택 |
 | 공통 | 순차입금은 총부채 − 현금. 주식수가 없으면 per-share 값 대신 배수만 표시 |
 
-현재 앱에 적용된 보완:
-- BPS 누락 시 자기자본 ÷ 주식수
+현재 앱에 적용된 기능:
+- BPS 누락 시 자기자본 ÷ 주식수, **정상화 BPS 수동 입력**
 - EBITDA 누락 시 영업이익 + 감가상각비
-- LTM EBITDA와 3년 평균 EBITDA 제공
-- EV/EBITDA의 정상화 EBITDA 선택·수동 입력
-
-향후 확장 예정:
-- 정상화 BPS 수동 보정
-- Forward PBR·Forward EV/EBITDA
-- P/TBV·EV/EBIT 정식 지원
+- LTM·3년 평균·**5년 mid-cycle** EBITDA
+- **Forward PER·PBR·EV/EBITDA** (당해년도 컨센서스)
+- **P/TBV·EV/EBIT** 대체 지표
+- **동일 업종 PBR 중앙값과 피어 기준 참고가**
+- 금융주 **DDM 참고가**, 업종별 적합성 안내
 
 **4) 업종 적합성 판단**
 
@@ -5122,16 +5436,15 @@ PEGR은 **PER을 EPS 성장률로 나눈 값**입니다. "이익 성장 속도�
 | 경기민감·장치산업 | 정상화 EV/EBITDA, PBR | 정점 EBITDA 기준 배수 |
 | 자본잠식 기업 | P/S, P/A, EV/Sales, DCF | PBR, RIM |
 
-은행·보험은 EV/EBITDA가 구조적으로 의미가 없으므로 `N/M · 금융업 부적합`으로
-표시하는 것이 적절합니다. 현재 앱은 N/M 사유와 대체 지표를 표시하며, 업종 부적합
-자동 플래그는 향후 적용 예정입니다.
+금융업은 EV/EBITDA 화면에서 경고와 함께 PBR·RIM·DDM을 우선하도록 안내하고,
+DDM 참고가를 함께 표시합니다. 경기민감 업종은 5년 mid-cycle EBITDA를 선택할 수 있습니다.
 
 **요약**
 
 - `-` 대신 **N/M + 사유**로 왜 계산되지 않는지 보여줍니다.
-- 적자·자본잠식·EBITDA 적자 기업에는 **P/S·EV/Sales·P/A**를 함께 제시합니다.
-- BPS·EBITDA는 재무제표에서 파생 계산해 최대한 채웁니다.
-- 업종에 따라 원래 적합하지 않은 지표는 다른 모델로 안내합니다.
+- 적자·자본잠식·EBITDA 적자 기업에는 **P/S·EV/Sales·P/A·P/TBV·EV/EBIT**를 제시합니다.
+- BPS·EBITDA는 재무제표에서 파생 계산하고, 5년 mid-cycle과 Forward 지표를 제공합니다.
+- 금융주는 DDM, 경기민감주는 정상화 EBITDA, 자본잠식 기업은 P/S·P/A로 안내합니다.
 """
         )
         st.info(

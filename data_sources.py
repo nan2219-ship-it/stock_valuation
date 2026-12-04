@@ -92,6 +92,9 @@ YAHOO_FIELDS = [
     "BasicEPS",
     "DilutedEPS",
     "TotalAssets",
+    "Goodwill",
+    "GoodwillAndOtherIntangibleAssets",
+    "IntangibleAssets",
     "CurrentAssets",
     "CashAndCashEquivalents",
     "CashCashEquivalentsAndShortTermInvestments",
@@ -144,8 +147,9 @@ class StockBundle:
     consensus: dict[str, float | str] = field(default_factory=dict)
     # Yahoo 0y/+1y revenue and EPS estimates (native currency).
     consensus_estimates: list[dict] = field(default_factory=list)
-    # Median trailing PER of same-industry peers.
+    # Median trailing PER / PBR of same-industry peers.
     industry_per: float = float("nan")
+    industry_pbr: float = float("nan")
 
 
 # ---------------------------------------------------------------------------
@@ -1048,20 +1052,32 @@ def _median_per(values) -> float:
     return float(pd.Series(clean).median()) if clean else float("nan")
 
 
-def fetch_naver_peer_per(peers: list[str]) -> float:
+def fetch_naver_peer_metrics(peers: list[str]) -> tuple[float, float]:
+    """Median PER and PBR of Naver peer companies."""
     if not peers:
-        return float("nan")
+        return float("nan"), float("nan")
     from concurrent.futures import ThreadPoolExecutor
 
-    def _peer_per(peer: str) -> float:
+    def _peer_metrics(peer: str) -> tuple[float, float]:
         try:
-            return fetch_naver_metrics(peer).get("per", float("nan"))
+            metrics = fetch_naver_metrics(peer)
+            return (
+                metrics.get("per", float("nan")),
+                metrics.get("pbr", float("nan")),
+            )
         except Exception:
-            return float("nan")
+            return float("nan"), float("nan")
 
     with ThreadPoolExecutor(max_workers=min(6, len(peers))) as pool:
-        values = list(pool.map(_peer_per, peers[:8]))
-    return _median_per(values)
+        values = list(pool.map(_peer_metrics, peers[:8]))
+    return (
+        _median_per([value[0] for value in values]),
+        _median_per([value[1] for value in values]),
+    )
+
+
+def fetch_naver_peer_per(peers: list[str]) -> float:
+    return fetch_naver_peer_metrics(peers)[0]
 
 
 def fetch_fnguide_consensus(code: str) -> list[dict]:
@@ -1127,36 +1143,44 @@ def fetch_fnguide_consensus(code: str) -> list[dict]:
     return estimates
 
 
-def fetch_yahoo_peer_per(peers: list[str]) -> float:
+def fetch_yahoo_peer_metrics(peers: list[str]) -> tuple[float, float]:
+    """Median PER and PBR of US peers, with a Naver fallback."""
     if not peers:
-        return float("nan")
+        return float("nan"), float("nan")
     from concurrent.futures import ThreadPoolExecutor
 
-    def _peer_per(peer: str) -> float:
+    def _peer_metrics(peer: str) -> tuple[float, float]:
         try:
             quote = fetch_yahoo_quote(peer)
             per = quote.get("per")
-            if per is None or pd.isna(per):
-                price = quote.get("price")
-                eps = quote.get("eps")
-                per = (
-                    float(price) / float(eps)
-                    if price is not None
-                    and eps is not None
-                    and not pd.isna(price)
-                    and not pd.isna(eps)
-                    and eps > 0
-                    else float("nan")
-                )
-            if per is None or pd.isna(per):
-                per = fetch_naver_us_metrics(peer).get("per", float("nan"))
-            return per
+            pbr = quote.get("pbr")
+            price = quote.get("price")
+            eps = quote.get("eps")
+            bps = quote.get("bps")
+            if (per is None or pd.isna(per)) and price and eps and eps > 0:
+                per = float(price) / float(eps)
+            if (pbr is None or pd.isna(pbr)) and price and bps and bps > 0:
+                pbr = float(price) / float(bps)
+            if per is None or pd.isna(per) or pbr is None or pd.isna(pbr):
+                naver = fetch_naver_us_metrics(peer)
+                if per is None or pd.isna(per):
+                    per = naver.get("per", float("nan"))
+                if pbr is None or pd.isna(pbr):
+                    pbr = naver.get("pbr", float("nan"))
+            return per, pbr
         except Exception:
-            return float("nan")
+            return float("nan"), float("nan")
 
     with ThreadPoolExecutor(max_workers=min(4, len(peers))) as pool:
-        values = list(pool.map(_peer_per, peers[:6]))
-    return _median_per(values)
+        values = list(pool.map(_peer_metrics, peers[:6]))
+    return (
+        _median_per([value[0] for value in values]),
+        _median_per([value[1] for value in values]),
+    )
+
+
+def fetch_yahoo_peer_per(peers: list[str]) -> float:
+    return fetch_yahoo_peer_metrics(peers)[0]
 
 
 # ---------------------------------------------------------------------------
@@ -1186,6 +1210,7 @@ def build_bundle(
     consensus_data: dict[str, float | str] = {}
     consensus_estimates: list[dict] = []
     industry_per = float("nan")
+    industry_pbr = float("nan")
 
     if is_us:
         symbol = str(code).upper()
@@ -1342,7 +1367,7 @@ def build_bundle(
                 "payout": consensus_payout,
             }
         consensus_estimates = quote.get("estimates", []) or []
-        industry_per = fetch_yahoo_peer_per(list(peers))
+        industry_per, industry_pbr = fetch_yahoo_peer_metrics(list(peers))
     else:
         metrics = fetch_naver_metrics(code)
         naver_annual, consensus = fetch_naver_finance(code, "annual")
@@ -1369,7 +1394,7 @@ def build_bundle(
         currency = "KRW"
 
         industry_peers = fetch_naver_industry_peers(code)
-        industry_per = fetch_naver_peer_per(industry_peers)
+        industry_per, industry_pbr = fetch_naver_peer_metrics(industry_peers)
         # FnGuide consensus (2026E~2028E) is richer than Yahoo's 0y/+1y:
         # it includes operating income and net income, not just revenue/EPS.
         consensus_estimates = fetch_fnguide_consensus(code)
@@ -1419,6 +1444,7 @@ def build_bundle(
         consensus=consensus_data,
         consensus_estimates=consensus_estimates,
         industry_per=industry_per,
+        industry_pbr=industry_pbr,
     )
 
 
@@ -1445,7 +1471,7 @@ def _step_align(series: pd.Series, index: pd.DatetimeIndex) -> pd.Series:
 
 
 def build_valuation_history(bundle: StockBundle, years: int = 5) -> pd.DataFrame:
-    """Daily PER/PBR history from reported EPS/BPS and the price series.
+    """Daily PER/PBR/P-S history from reported EPS/BPS/sales and prices.
 
     Annual figures are applied 90 days after the fiscal year end and quarterly
     figures 45 days after the quarter end (approximate Korean filing deadlines),
@@ -1501,6 +1527,16 @@ def build_valuation_history(bundle: StockBundle, years: int = 5) -> pd.DataFrame
                         "effective": period_end + pd.Timedelta(days=90),
                         "kind": "BPS",
                         "value": float(bps),
+                    }
+                )
+
+            revenue = row.get("TotalRevenue")
+            if pd.notna(revenue) and pd.notna(shares) and shares > 0:
+                events.append(
+                    {
+                        "effective": period_end + pd.Timedelta(days=90),
+                        "kind": "SPS",
+                        "value": float(revenue) / shares,
                     }
                 )
 
@@ -1583,12 +1619,36 @@ def build_valuation_history(bundle: StockBundle, years: int = 5) -> pd.DataFrame
                 }
             )
 
+    # --- trailing 12M sales per share (P/S history) ----------------------
+    if bundle.quarterly is not None and not bundle.quarterly.empty:
+        quarterly_sorted = bundle.quarterly.sort_index()
+        revenues = pd.to_numeric(
+            quarterly_sorted.get("TotalRevenue"), errors="coerce"
+        )
+        if revenues is not None:
+            for position, (date, row) in enumerate(quarterly_sorted.iterrows()):
+                window = revenues.iloc[max(0, position - 3) : position + 1].dropna()
+                if len(window) < 4:
+                    continue
+                shares = row.get("BasicAverageShares")
+                if pd.isna(shares) or not shares or shares <= 0:
+                    shares = row.get("DilutedAverageShares")
+                if pd.isna(shares) or not shares or shares <= 0:
+                    continue
+                events.append(
+                    {
+                        "effective": pd.Timestamp(date) + pd.Timedelta(days=45),
+                        "kind": "SPS",
+                        "value": float(window.sum()) / float(shares),
+                    }
+                )
+
     if not events:
         return pd.DataFrame()
 
     frame = pd.DataFrame(events).sort_values(["effective", "kind"], kind="stable")
     history = pd.DataFrame(index=close.index)
-    for kind, column in (("EPS", "PER"), ("BPS", "PBR")):
+    for kind, column in (("EPS", "PER"), ("BPS", "PBR"), ("SPS", "PS")):
         subset = frame[frame["kind"] == kind]
         if subset.empty:
             continue

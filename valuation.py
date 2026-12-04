@@ -589,10 +589,12 @@ class EVEBITDAResult:
 def run_ev_ebitda(inp: EVEBITDAInputs) -> EVEBITDAResult:
     if inp.shares <= 0 or pd.isna(inp.shares):
         raise ValueError("발행주식수는 0보다 커야 합니다.")
-    if inp.ebitda <= 0:
+    if pd.isna(inp.ebitda) or inp.ebitda <= 0:
         raise ValueError("EBITDA는 0보다 커야 합니다.")
-    if inp.multiple <= 0:
+    if pd.isna(inp.multiple) or inp.multiple <= 0:
         raise ValueError("EV/EBITDA 배수는 0보다 커야 합니다.")
+    if pd.isna(inp.net_debt):
+        raise ValueError("순차입금 데이터가 없습니다.")
 
     warnings: list[str] = []
     enterprise_value = inp.ebitda * inp.multiple
