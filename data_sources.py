@@ -770,13 +770,22 @@ def _fetch_yahoo_types(
         return pd.DataFrame()
     end = period2 if period2 is not None else int(time.time()) + 86400
     types = ",".join(type_names)
-    url = (
-        f"{YAHOO_TS}/{symbol}?symbol={symbol}&type={types}"
-        f"&period1={period1}&period2={end}"
-    )
-    response = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
-    response.raise_for_status()
-    payload = response.json()
+    payload = None
+    last_error: Exception | None = None
+    for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
+        url = (
+            f"https://{host}/ws/fundamentals-timeseries/v1/finance/timeseries/{symbol}"
+            f"?symbol={symbol}&type={types}&period1={period1}&period2={end}"
+        )
+        try:
+            response = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
+            response.raise_for_status()
+            payload = response.json()
+            break
+        except Exception as exc:
+            last_error = exc
+    if payload is None:
+        raise last_error or RuntimeError("Yahoo fundamentals request failed")
 
     series: dict[str, pd.Series] = {}
     for item in payload.get("timeseries", {}).get("result", []) or []:
@@ -998,8 +1007,18 @@ def fetch_yahoo_quote(symbol: str) -> dict[str, float | str]:
 
 def fetch_yahoo_fundamentals(symbol: str) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Fetch annual/quarterly statements. Falls back to the other market suffix."""
-    annual = _fetch_yahoo_period(symbol, "annual")
-    quarterly = _fetch_yahoo_period(symbol, "quarterly")
+    annual = pd.DataFrame()
+    quarterly = pd.DataFrame()
+    for attempt in range(2):
+        try:
+            annual = _fetch_yahoo_period(symbol, "annual")
+            quarterly = _fetch_yahoo_period(symbol, "quarterly")
+        except Exception:
+            annual, quarterly = pd.DataFrame(), pd.DataFrame()
+        if not annual.empty:
+            break
+        if attempt == 0:
+            time.sleep(0.6)
 
     if annual.empty and symbol.endswith((".KS", ".KQ")):
         alternative = symbol[:-3] + (".KQ" if symbol.endswith(".KS") else ".KS")
@@ -1012,17 +1031,65 @@ def fetch_yahoo_fundamentals(symbol: str) -> tuple[pd.DataFrame, pd.DataFrame]:
     return annual, quarterly
 
 
+def _fetch_yahoo_chart(symbol: str, years: int = 5) -> pd.DataFrame:
+    """Daily OHLCV fallback when FinanceDataReader's price endpoint fails."""
+    end = int(time.time())
+    start = end - int(365.25 * years * 86400)
+    result = []
+    for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
+        url = (
+            f"https://{host}/v8/finance/chart/{symbol}"
+            f"?period1={start}&period2={end}&interval=1d&events=div%2Csplits"
+        )
+        try:
+            response = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
+            response.raise_for_status()
+            result = (response.json().get("chart") or {}).get("result") or []
+        except Exception:
+            result = []
+        if result:
+            break
+    if not result:
+        return pd.DataFrame()
+    data = result[0]
+    timestamps = data.get("timestamp") or []
+    if not timestamps:
+        return pd.DataFrame()
+    quote = ((data.get("indicators") or {}).get("quote") or [{}])[0] or {}
+    index = pd.to_datetime(timestamps, unit="s", utc=True).tz_localize(None)
+    frame = pd.DataFrame(
+        {
+            "Open": quote.get("open"),
+            "High": quote.get("high"),
+            "Low": quote.get("low"),
+            "Close": quote.get("close"),
+            "Volume": quote.get("volume"),
+        },
+        index=index,
+    )
+    return frame.dropna(subset=["Close"]).sort_index()
+
+
 def fetch_prices(code: str, years: int = 5) -> pd.DataFrame:
     start = (pd.Timestamp.today() - pd.DateOffset(years=years)).strftime("%Y-%m-%d")
     try:
         prices = fdr.DataReader(code, start)
+        if prices is not None and not prices.empty:
+            prices = prices.copy()
+            prices.index = pd.to_datetime(prices.index)
+            return prices.sort_index()
     except Exception:
-        return pd.DataFrame()
-    if prices is None or prices.empty:
-        return pd.DataFrame()
-    prices = prices.copy()
-    prices.index = pd.to_datetime(prices.index)
-    return prices.sort_index()
+        pass
+
+    # Yahoo chart endpoint is a reliable fallback for US tickers and KR codes.
+    symbols = [str(code)]
+    if str(code).isdigit():
+        symbols = [f"{code}.KS", f"{code}.KQ"]
+    for symbol in symbols:
+        fallback = _fetch_yahoo_chart(symbol, years)
+        if not fallback.empty:
+            return fallback
+    return pd.DataFrame()
 
 
 def fetch_naver_industry_peers(code: str, limit: int = 8) -> list[str]:

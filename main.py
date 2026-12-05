@@ -1239,7 +1239,18 @@ def _valuation_axis_upper(series: pd.Series, quantile: float = 0.97) -> float:
 def render_valuation_history(bundle: ds.StockBundle, years: int = 5) -> None:
     history = ds.build_valuation_history(bundle, years=years)
     if history is None or history.empty:
-        st.info("PER/PBR 이력 데이터를 계산할 수 없습니다.")
+        if bundle.prices is None or bundle.prices.empty:
+            st.info(
+                "주가 데이터를 불러오지 못해 밸류에이션 이력을 계산할 수 없습니다. "
+                "새로고침 후 다시 조회하세요."
+            )
+        elif bundle.annual is None or bundle.annual.empty:
+            st.info(
+                "재무제표 데이터를 불러오지 못해 밸류에이션 이력을 계산할 수 없습니다. "
+                "새로고침 후 다시 조회하세요."
+            )
+        else:
+            st.info("PER/PBR 이력 데이터를 계산할 수 없습니다.")
         return
 
     st.subheader(f"밸류에이션 추이 (최근 {years}년)")
@@ -4493,6 +4504,47 @@ World Bank (버핏 지수용 GDP)
 - 화면 금액은 **USD·백만 달러** 기준이며, DCF/RIM/EV에 컨센서스와 매뉴얼 입력을 함께 사용할 수 있습니다.
 """
         )
+
+        with st.expander("데이터 연결 진단 (클라우드)"):
+            st.caption(
+                "NVIDIA(NVDA) 기준으로 각 데이터 소스의 응답을 확인합니다. "
+                "Streamlit Cloud에서만 이력이 비어 있을 때 실행해 보세요."
+            )
+            if st.button("연결 테스트 실행", key="diagnose_nvda"):
+                with st.spinner("데이터 소스를 확인하는 중입니다..."):
+                    prices = ds.fetch_prices("NVDA")
+                    chart = ds._fetch_yahoo_chart("NVDA")
+                    annual, quarterly = ds.fetch_yahoo_fundamentals("NVDA")
+                    naver = ds.fetch_naver_us_metrics("NVDA", "NVDA.O")
+                diagnostic = pd.DataFrame(
+                    [
+                        {
+                            "소스": "FinanceDataReader 주가",
+                            "상태": f"{len(prices)}행" if not prices.empty else "실패",
+                        },
+                        {
+                            "소스": "Yahoo Chart 폴백",
+                            "상태": f"{len(chart)}행" if not chart.empty else "실패",
+                        },
+                        {
+                            "소스": "Yahoo 연간 재무",
+                            "상태": f"{len(annual)}행" if not annual.empty else "실패",
+                        },
+                        {
+                            "소스": "Yahoo 분기 재무",
+                            "상태": f"{len(quarterly)}행" if not quarterly.empty else "실패",
+                        },
+                        {
+                            "소스": "네이버 미국 지표",
+                            "상태": (
+                                f"현재가 {naver.get('price')}"
+                                if naver
+                                else "실패"
+                            ),
+                        },
+                    ]
+                )
+                st.dataframe(diagnostic, hide_index=True, width="stretch")
 
         st.markdown("**바로가기**")
         link_columns = st.columns(3)
