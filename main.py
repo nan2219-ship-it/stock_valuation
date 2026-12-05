@@ -1260,6 +1260,11 @@ def render_valuation_history(bundle: ds.StockBundle, years: int = 5) -> None:
         "P/S = 주가 ÷ 주당 매출입니다. 실적 발표 시점(연간 90일, 분기 45일 후)에 "
         "계단식으로 반영합니다."
     )
+    if history.attrs.get("fallback"):
+        st.warning(
+            "과거 재무 시계열을 불러오지 못해 현재 EPS/BPS 기준으로 표시합니다. "
+            "새로고침 후 다시 조회하면 과거 이력이 복구될 수 있습니다."
+        )
 
     per_available = "PER" in history.columns and history["PER"].notna().any()
     if per_available:
@@ -4535,6 +4540,31 @@ World Bank (버핏 지수용 GDP)
                     if not history.empty and "PER" in history.columns
                     else 0
                 )
+
+                def nonnull(frame, columns):
+                    for name in columns:
+                        if frame is not None and name in frame.columns:
+                            series = pd.to_numeric(frame[name], errors="coerce")
+                            return int(series.notna().sum())
+                    return 0
+
+                annual_eps_rows = nonnull(bundle.annual, ("BasicEPS", "DilutedEPS"))
+                annual_equity_rows = nonnull(
+                    bundle.annual, ("StockholdersEquity",)
+                )
+                annual_share_rows = nonnull(
+                    bundle.annual, ("BasicAverageShares", "DilutedAverageShares")
+                )
+                annual_income_rows = nonnull(bundle.annual, ("NetIncome",))
+                annual_revenue_rows = nonnull(bundle.annual, ("TotalRevenue",))
+                quarterly_share_rows = nonnull(
+                    bundle.quarterly, ("BasicAverageShares", "DilutedAverageShares")
+                )
+                price_tz = (
+                    str(bundle.prices.index.tz)
+                    if bundle.prices is not None and not bundle.prices.empty
+                    else "-"
+                )
                 diagnostic = pd.DataFrame(
                     [
                         {
@@ -4576,6 +4606,38 @@ World Bank (버핏 지수용 GDP)
                                 if bundle.annual is not None and not bundle.annual.empty
                                 else "실패"
                             ),
+                        },
+                        {
+                            "소스": "연간 EPS 유효",
+                            "상태": f"{annual_eps_rows}행",
+                        },
+                        {
+                            "소스": "연간 자본 유효",
+                            "상태": f"{annual_equity_rows}행",
+                        },
+                        {
+                            "소스": "연간 주식수 유효",
+                            "상태": f"{annual_share_rows}행",
+                        },
+                        {
+                            "소스": "연간 순이익 유효",
+                            "상태": f"{annual_income_rows}행",
+                        },
+                        {
+                            "소스": "연간 매출 유효",
+                            "상태": f"{annual_revenue_rows}행",
+                        },
+                        {
+                            "소스": "분기 주식수 유효",
+                            "상태": f"{quarterly_share_rows}행",
+                        },
+                        {
+                            "소스": "Trailing EPS",
+                            "상태": f"{len(bundle.trailing_eps)}행",
+                        },
+                        {
+                            "소스": "주가 시간대",
+                            "상태": price_tz,
                         },
                         {
                             "소스": "PER/PBR 이력",

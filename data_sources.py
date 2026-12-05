@@ -1710,6 +1710,27 @@ def build_valuation_history(bundle: StockBundle, years: int = 5) -> pd.DataFrame
                     }
                 )
 
+    # If statement events are unusable, anchor the current metrics so the chart
+    # still renders instead of showing an empty state.
+    fallback_used = False
+    anchor = close.index.min()
+    current_eps = bundle.metrics.get("eps", float("nan"))
+    current_bps = bundle.metrics.get("bps", float("nan"))
+    if (
+        not any(event["kind"] == "EPS" for event in events)
+        and pd.notna(current_eps)
+        and current_eps > 0
+    ):
+        events.append({"effective": anchor, "kind": "EPS", "value": float(current_eps)})
+        fallback_used = True
+    if (
+        not any(event["kind"] == "BPS" for event in events)
+        and pd.notna(current_bps)
+        and current_bps > 0
+    ):
+        events.append({"effective": anchor, "kind": "BPS", "value": float(current_bps)})
+        fallback_used = True
+
     if not events:
         return pd.DataFrame()
 
@@ -1726,4 +1747,5 @@ def build_valuation_history(bundle: StockBundle, years: int = 5) -> pd.DataFrame
         history[column] = close / aligned.where(aligned > 0)
 
     history = history.dropna(how="all")
+    history.attrs["fallback"] = fallback_used
     return history
