@@ -1570,6 +1570,8 @@ def build_valuation_history(bundle: StockBundle, years: int = 5) -> pd.DataFrame
             shares = row.get("BasicAverageShares")
             if pd.isna(shares) or not shares or shares <= 0:
                 shares = row.get("DilutedAverageShares")
+            if pd.isna(shares) or not shares or shares <= 0:
+                shares = bundle.profile.shares
             shares = float(shares) if pd.notna(shares) and shares > 0 else float("nan")
 
             eps = row.get("BasicEPS")
@@ -1674,6 +1676,8 @@ def build_valuation_history(bundle: StockBundle, years: int = 5) -> pd.DataFrame
             if pd.isna(shares) or not shares or shares <= 0:
                 shares = row.get("DilutedAverageShares")
             if pd.isna(shares) or not shares or shares <= 0:
+                shares = bundle.profile.shares
+            if pd.isna(shares) or not shares or shares <= 0:
                 continue
             equity = row.get("StockholdersEquity")
             if pd.isna(equity) or equity <= 0:
@@ -1700,6 +1704,8 @@ def build_valuation_history(bundle: StockBundle, years: int = 5) -> pd.DataFrame
                 shares = row.get("BasicAverageShares")
                 if pd.isna(shares) or not shares or shares <= 0:
                     shares = row.get("DilutedAverageShares")
+                if pd.isna(shares) or not shares or shares <= 0:
+                    shares = bundle.profile.shares
                 if pd.isna(shares) or not shares or shares <= 0:
                     continue
                 events.append(
