@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from concurrent.futures import ThreadPoolExecutor
 import html
 
 import numpy as np
@@ -1340,13 +1341,18 @@ def render_sidebar() -> tuple[str, str, str] | None:
     st.sidebar.title("📈 Stock Valuation")
     page = st.sidebar.radio(
         "페이지",
-        ["대시보드", "세부 재무 정보", "밸류에이션", "계산기준"],
+        ["대시보드", "종목 스크리닝", "세부 재무 정보", "밸류에이션", "계산기준"],
         key="page",
     )
 
     if page == "계산기준":
         st.sidebar.divider()
         st.sidebar.caption("데이터: FinanceDataReader · Naver Finance · Yahoo Finance")
+        return page, "", ""
+
+    if page == "종목 스크리닝":
+        st.sidebar.divider()
+        st.sidebar.caption("시가총액 상위 종목을 필터링합니다.")
         return page, "", ""
 
     st.sidebar.divider()
@@ -5701,6 +5707,595 @@ def _render_footer() -> None:
     )
 
 
+def _screen_latest_actual(
+    frame: pd.DataFrame | None, consensus: set[str], item: str
+) -> float:
+    if frame is None or frame.empty or item not in frame.index:
+        return float("nan")
+    columns = [column for column in frame.columns if column not in consensus]
+    if not columns:
+        return float("nan")
+    series = pd.to_numeric(frame.loc[item, columns], errors="coerce").dropna()
+    return float(series.iloc[-1]) if not series.empty else float("nan")
+
+
+def _eps_cagr(frame: pd.DataFrame | None, consensus: set[str]) -> float:
+    if frame is None or frame.empty or "EPS" not in frame.index:
+        return float("nan")
+    columns = [column for column in frame.columns if column not in consensus]
+    if len(columns) < 2:
+        return float("nan")
+    series = pd.to_numeric(frame.loc["EPS", columns], errors="coerce").dropna()
+    series = series[series > 0]
+    if len(series) < 2:
+        return float("nan")
+    first, last = float(series.iloc[0]), float(series.iloc[-1])
+    years = len(series) - 1
+    if first <= 0 or last <= 0 or years <= 0:
+        return float("nan")
+    return (last / first) ** (1 / years) - 1
+
+
+def _screen_kr_row(row: pd.Series) -> dict[str, object]:
+    code = str(row.get("Code", ""))
+    name = str(row.get("Name", ""))
+    market = str(row.get("Market", ""))
+    price = float(row["Close"]) if pd.notna(row.get("Close")) else float("nan")
+    market_cap = float(row["Marcap"]) if pd.notna(row.get("Marcap")) else float("nan")
+    annual, consensus = ds.fetch_naver_finance(code, "annual")
+    eps = _screen_latest_actual(annual, consensus, "EPS")
+    bps = _screen_latest_actual(annual, consensus, "BPS")
+    dps = _screen_latest_actual(annual, consensus, "주당배당금")
+    per = (
+        price / eps
+        if pd.notna(price) and pd.notna(eps) and eps > 0
+        else _screen_latest_actual(annual, consensus, "PER")
+    )
+    pbr = (
+        price / bps
+        if pd.notna(price) and pd.notna(bps) and bps > 0
+        else _screen_latest_actual(annual, consensus, "PBR")
+    )
+    growth = _eps_cagr(annual, consensus)
+    peg = (
+        per / (growth * 100)
+        if pd.notna(per) and pd.notna(growth) and per > 0 and growth > 0
+        else float("nan")
+    )
+    if pd.notna(per) and per <= 0:
+        per = float("nan")
+    if pd.notna(pbr) and pbr <= 0:
+        pbr = float("nan")
+    return {
+        "Code": code,
+        "Name": name,
+        "Market": market,
+        "MarketCap": market_cap,
+        "PER": per,
+        "PBR": pbr,
+        "ROE": _screen_latest_actual(annual, consensus, "ROE"),
+        "OpMargin": _screen_latest_actual(annual, consensus, "영업이익률"),
+        "DebtRatio": _screen_latest_actual(annual, consensus, "부채비율"),
+        "DividendYield": (
+            dps / price * 100
+            if pd.notna(dps) and pd.notna(price) and price > 0
+            else float("nan")
+        ),
+        "PEG": peg,
+    }
+
+
+def _screen_us_basic(row: pd.Series) -> dict[str, object]:
+    code = str(row.get("Code", ""))
+    reuters_code = str(row.get("ReutersCode", "") or "")
+    price = float(row["Close"]) if pd.notna(row.get("Close")) else float("nan")
+    market_cap = float(row["Marcap"]) if pd.notna(row.get("Marcap")) else float("nan")
+    naver = ds.fetch_naver_us_metrics(code, reuters_code)
+    if pd.isna(price):
+        price = float(naver.get("price", float("nan")))
+    if pd.isna(market_cap):
+        market_cap = float(naver.get("market_cap", float("nan")))
+    per = naver.get("per", float("nan"))
+    pbr = naver.get("pbr", float("nan"))
+    dividend = naver.get("dividend", float("nan"))
+    if pd.notna(per) and per <= 0:
+        per = float("nan")
+    if pd.notna(pbr) and pbr <= 0:
+        pbr = float("nan")
+    return {
+        "Code": code,
+        "Name": str(row.get("Name", "")),
+        "Market": "US",
+        "MarketCap": market_cap,
+        "PER": per,
+        "PBR": pbr,
+        "DividendYield": (
+            dividend / price * 100
+            if pd.notna(dividend) and pd.notna(price) and price > 0
+            else float("nan")
+        ),
+        "Shares": naver.get("shares", float("nan")),
+    }
+
+
+def _screen_us_detail(code: str, shares: float, per: float) -> dict[str, object]:
+    annual = ds._fetch_yahoo_period(code, "annual")
+    revenue = _latest(annual, "TotalRevenue")
+    ebit = _latest(annual, "OperatingIncome")
+    net_income = _latest(annual, "NetIncome")
+    equity = _latest(annual, "StockholdersEquity")
+    assets = _latest(annual, "TotalAssets")
+    equity_series = (
+        pd.to_numeric(annual["StockholdersEquity"], errors="coerce").dropna()
+        if annual is not None
+        and not annual.empty
+        and "StockholdersEquity" in annual.columns
+        else pd.Series(dtype=float)
+    )
+    average_equity = (
+        float(equity_series.tail(2).mean()) if not equity_series.empty else equity
+    )
+    roe = (
+        net_income / average_equity * 100
+        if pd.notna(net_income)
+        and pd.notna(average_equity)
+        and average_equity > 0
+        else float("nan")
+    )
+    operating_margin = (
+        ebit / revenue * 100
+        if pd.notna(ebit) and pd.notna(revenue) and revenue > 0
+        else float("nan")
+    )
+    debt_ratio = (
+        (assets - equity) / equity * 100
+        if pd.notna(assets) and pd.notna(equity) and equity > 0
+        else float("nan")
+    )
+    eps_series = (
+        pd.to_numeric(annual["BasicEPS"], errors="coerce").dropna()
+        if annual is not None and not annual.empty and "BasicEPS" in annual.columns
+        else pd.Series(dtype=float)
+    )
+    if eps_series.empty and pd.notna(net_income) and pd.notna(shares) and shares > 0:
+        eps_series = pd.Series([net_income / shares])
+    eps_series = eps_series[eps_series > 0]
+    growth = float("nan")
+    if len(eps_series) >= 2:
+        first, last = float(eps_series.iloc[0]), float(eps_series.iloc[-1])
+        years = len(eps_series) - 1
+        if first > 0 and last > 0 and years > 0:
+            growth = (last / first) ** (1 / years) - 1
+    peg = (
+        per / (growth * 100)
+        if pd.notna(per) and pd.notna(growth) and per > 0 and growth > 0
+        else float("nan")
+    )
+    return {
+        "Code": code,
+        "ROE": roe,
+        "OpMargin": operating_margin,
+        "DebtRatio": debt_ratio,
+        "PEG": peg,
+    }
+
+
+def _screen_us_row(row: pd.Series) -> dict[str, object]:
+    code = str(row.get("Code", ""))
+    name = str(row.get("Name", ""))
+    reuters_code = str(row.get("ReutersCode", "") or "")
+    price = float(row["Close"]) if pd.notna(row.get("Close")) else float("nan")
+    market_cap = float(row["Marcap"]) if pd.notna(row.get("Marcap")) else float("nan")
+    naver = ds.fetch_naver_us_metrics(code, reuters_code)
+    annual = ds._fetch_yahoo_period(code, "annual")
+    if pd.isna(price):
+        price = float(naver.get("price", float("nan")))
+    if pd.isna(market_cap):
+        market_cap = float(naver.get("market_cap", float("nan")))
+    per = naver.get("per", float("nan"))
+    pbr = naver.get("pbr", float("nan"))
+    dividend = naver.get("dividend", float("nan"))
+    revenue = _latest(annual, "TotalRevenue")
+    ebit = _latest(annual, "OperatingIncome")
+    net_income = _latest(annual, "NetIncome")
+    equity = _latest(annual, "StockholdersEquity")
+    assets = _latest(annual, "TotalAssets")
+    equity_series = (
+        pd.to_numeric(annual["StockholdersEquity"], errors="coerce").dropna()
+        if annual is not None and not annual.empty and "StockholdersEquity" in annual.columns
+        else pd.Series(dtype=float)
+    )
+    average_equity = (
+        float(equity_series.tail(2).mean()) if not equity_series.empty else equity
+    )
+    roe = (
+        net_income / average_equity * 100
+        if pd.notna(net_income)
+        and pd.notna(average_equity)
+        and average_equity > 0
+        else float("nan")
+    )
+    operating_margin = (
+        ebit / revenue * 100
+        if pd.notna(ebit) and pd.notna(revenue) and revenue > 0
+        else float("nan")
+    )
+    debt_ratio = (
+        (assets - equity) / equity * 100
+        if pd.notna(assets) and pd.notna(equity) and equity > 0
+        else float("nan")
+    )
+    shares = naver.get("shares", float("nan"))
+    eps_series = (
+        pd.to_numeric(annual["BasicEPS"], errors="coerce").dropna()
+        if annual is not None and not annual.empty and "BasicEPS" in annual.columns
+        else pd.Series(dtype=float)
+    )
+    if eps_series.empty and pd.notna(net_income) and pd.notna(shares) and shares > 0:
+        eps_series = pd.Series([net_income / shares])
+    eps_series = eps_series[eps_series > 0]
+    growth = float("nan")
+    if len(eps_series) >= 2:
+        first, last = float(eps_series.iloc[0]), float(eps_series.iloc[-1])
+        years = len(eps_series) - 1
+        if first > 0 and last > 0 and years > 0:
+            growth = (last / first) ** (1 / years) - 1
+    peg = (
+        per / (growth * 100)
+        if pd.notna(per) and pd.notna(growth) and per > 0 and growth > 0
+        else float("nan")
+    )
+    if pd.notna(per) and per <= 0:
+        per = float("nan")
+    if pd.notna(pbr) and pbr <= 0:
+        pbr = float("nan")
+    return {
+        "Code": code,
+        "Name": name,
+        "Market": "US",
+        "MarketCap": market_cap,
+        "PER": per,
+        "PBR": pbr,
+        "ROE": roe,
+        "OpMargin": operating_margin,
+        "DebtRatio": debt_ratio,
+        "DividendYield": (
+            dividend / price * 100
+            if pd.notna(dividend) and pd.notna(price) and price > 0
+            else float("nan")
+        ),
+        "PEG": peg,
+    }
+
+
+@st.cache_data(ttl=3600, show_spinner="미국 상위 종목 시세를 불러오는 중입니다...")
+def load_us_screening_basics(size: int = 150) -> pd.DataFrame:
+    listing = load_listing("US").copy()
+    if listing.empty:
+        return pd.DataFrame()
+    listing["Marcap"] = pd.to_numeric(listing["Marcap"], errors="coerce")
+    listing = (
+        listing.dropna(subset=["Marcap"])
+        .sort_values("Marcap", ascending=False)
+        .head(size)
+    )
+    rows = [row for _, row in listing.iterrows()]
+
+    def _safe(row: pd.Series):
+        try:
+            return _screen_us_basic(row)
+        except Exception:
+            return None
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(_safe, rows))
+    frame = pd.DataFrame([item for item in results if item])
+    for column in ("MarketCap", "PER", "PBR", "DividendYield", "Shares"):
+        if column in frame.columns:
+            frame[column] = pd.to_numeric(frame[column], errors="coerce")
+    return frame
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def load_us_screening_details(
+    entries: tuple[tuple[str, float, float], ...]
+) -> pd.DataFrame:
+    def _safe(entry: tuple[str, float, float]):
+        code, shares, per = entry
+        try:
+            return _screen_us_detail(code, shares, per)
+        except Exception:
+            return None
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(_safe, entries))
+    frame = pd.DataFrame([item for item in results if item])
+    for column in ("ROE", "OpMargin", "DebtRatio", "PEG"):
+        if column in frame.columns:
+            frame[column] = pd.to_numeric(frame[column], errors="coerce")
+    return frame
+
+
+@st.cache_data(ttl=3600, show_spinner="상위 종목 지표를 불러오는 중입니다...")
+def load_screening_data(region: str, universe_size: int) -> pd.DataFrame:
+    listing = load_listing(region).copy()
+    if listing.empty:
+        return pd.DataFrame()
+    listing["Marcap"] = pd.to_numeric(listing["Marcap"], errors="coerce")
+    listing = (
+        listing.dropna(subset=["Marcap"])
+        .sort_values("Marcap", ascending=False)
+        .head(universe_size)
+    )
+    rows = [row for _, row in listing.iterrows()]
+    fetch = _screen_us_row if region == "US" else _screen_kr_row
+
+    def _safe(row: pd.Series):
+        try:
+            return fetch(row)
+        except Exception:
+            return None
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(_safe, rows))
+    frame = pd.DataFrame([item for item in results if item])
+    for column in (
+        "MarketCap",
+        "PER",
+        "PBR",
+        "ROE",
+        "OpMargin",
+        "DebtRatio",
+        "DividendYield",
+        "PEG",
+    ):
+        if column in frame.columns:
+            frame[column] = pd.to_numeric(frame[column], errors="coerce")
+    return frame
+
+
+def _open_screener_selection(code: str, name: str, market: str) -> None:
+    st.session_state["selected_code"] = code
+    st.session_state["selected_name"] = name
+    st.session_state["selected_market"] = market
+    st.session_state["page"] = "대시보드"
+
+
+def _reset_screen_filters(columns: tuple[str, ...]) -> None:
+    for column in columns:
+        st.session_state.pop(f"screen_use_{column}", None)
+        st.session_state.pop(f"screen_range_{column}", None)
+
+
+def render_screener() -> None:
+    _set_currency("KRW")
+    st.title("🔎 종목 스크리닝")
+    st.caption(
+        "시가총액 상위 종목을 대상으로 재무 지표를 필터링합니다. "
+        "전체 시장 전수 조사는 API 제한 때문에 지원하지 않습니다."
+    )
+
+    market_label = st.radio(
+        "시장", ["한국", "미국"], horizontal=True, key="screen_market"
+    )
+    region = "US" if market_label == "미국" else "KR"
+    universe_options = [50, 100, 150] if region == "US" else [50, 100, 200]
+    default_universe = 150 if region == "US" else 100
+    universe_size = st.select_slider(
+        "데이터 조회 범위 (시가총액 상위)",
+        options=universe_options,
+        value=default_universe,
+        key=f"screen_universe_{region}",
+    )
+    if region == "US":
+        st.caption(
+            "미국은 시가총액 상위 150개까지 조회합니다. "
+            "1단계에서 150개 시세를, 2단계에서 기본 필터 통과 상위 50개만 "
+            "Yahoo 연간 재무로 상세 조회합니다."
+        )
+    else:
+        st.caption(
+            "한국은 시가총액 상위 50~200개를 조회합니다. "
+            "종목별 네이버 연간 재무 1회 호출로 PER/PBR/ROE/마진/부채/PEG를 계산합니다."
+        )
+    st.caption(
+        "PER·PBR은 최근 확정 연간 EPS/BPS 기준, PEG는 연간 EPS CAGR 기준입니다. "
+        "지표가 없는 종목은 해당 필터에서 자동 제외됩니다."
+    )
+
+    if region == "US":
+        data = load_us_screening_basics(int(universe_size))
+        if data is not None and not data.empty:
+            for column in ("ROE", "OpMargin", "DebtRatio", "PEG"):
+                data[column] = float("nan")
+    else:
+        data = load_screening_data(region, int(universe_size))
+    if data is None or data.empty:
+        st.warning("스크리닝 데이터를 불러오지 못했습니다. 잠시 후 다시 시도하세요.")
+        return
+
+    data["MarketCapDisplay"] = data["MarketCap"] / (
+        1e9 if region == "US" else 1e12
+    )
+    cap_unit = "$B" if region == "US" else "조원"
+
+    with st.expander("검색 필터 선택", expanded=True):
+        filter_columns = st.columns(2)
+        specs = [
+            ("PER", "PER", 0.0, 300.0, 1.0, (0.0, 300.0)),
+            ("PBR", "PBR", 0.0, 100.0, 0.5, (0.0, 100.0)),
+            ("ROE", "ROE (%)", -100.0, 500.0, 5.0, (-100.0, 500.0)),
+            (
+                "OpMargin",
+                "영업이익률 (%)",
+                -100.0,
+                500.0,
+                5.0,
+                (-100.0, 500.0),
+            ),
+            ("DebtRatio", "부채비율 (%)", 0.0, 2000.0, 10.0, (0.0, 2000.0)),
+            (
+                "MarketCapDisplay",
+                f"시가총액 ({cap_unit})",
+                0.0,
+                30000.0 if region == "US" else 10000.0,
+                10.0,
+                (
+                    0.0,
+                    30000.0 if region == "US" else 10000.0,
+                ),
+            ),
+            ("DividendYield", "배당수익률 (%)", 0.0, 50.0, 0.5, (0.0, 50.0)),
+            ("PEG", "PEG", 0.0, 50.0, 0.5, (0.0, 50.0)),
+        ]
+        active_filters = []
+        for index, (column, label, minimum, maximum, step, default) in enumerate(specs):
+            with filter_columns[index % 2]:
+                use = st.checkbox(label, key=f"screen_use_{column}")
+                if use:
+                    low, high = st.slider(
+                        f"{label} 범위",
+                        min_value=minimum,
+                        max_value=maximum,
+                        value=default,
+                        step=step,
+                        key=f"screen_range_{column}",
+                    )
+                    active_filters.append((column, low, high))
+        st.button(
+            "필터 조건 초기화",
+            key="screen_reset_filters",
+            on_click=_reset_screen_filters,
+            args=(tuple(spec[0] for spec in specs),),
+        )
+
+    basic_columns = {"PER", "PBR", "MarketCapDisplay", "DividendYield"}
+    basic_mask = pd.Series(True, index=data.index)
+    detail_filters = []
+    for column, low, high in active_filters:
+        if column in basic_columns:
+            basic_mask &= data[column].between(low, high, inclusive="both")
+        else:
+            detail_filters.append((column, low, high))
+
+    if region == "US":
+        candidates = (
+            data[basic_mask]
+            .sort_values("MarketCap", ascending=False)
+            .head(50)
+        )
+        entries = tuple(
+            (
+                str(row.Code),
+                float(row.Shares) if pd.notna(row.Shares) else 0.0,
+                float(row.PER) if pd.notna(row.PER) else 0.0,
+            )
+            for row in candidates.itertuples()
+        )
+        if entries:
+            with st.spinner(f"2단계 상세 지표 조회 중 ({len(entries)}개)..."):
+                details = load_us_screening_details(entries)
+            if details is not None and not details.empty:
+                data = data.drop(
+                    columns=[
+                        column
+                        for column in details.columns
+                        if column != "Code" and column in data.columns
+                    ],
+                    errors="ignore",
+                ).merge(details, on="Code", how="left")
+                data["MarketCapDisplay"] = data["MarketCap"] / 1e9
+                basic_mask = pd.Series(True, index=data.index)
+                for column, low, high in active_filters:
+                    if column in basic_columns:
+                        basic_mask &= data[column].between(
+                            low, high, inclusive="both"
+                        )
+            st.caption(
+                f"2단계: 기본 조건 통과 상위 {len(entries)}개 종목의 "
+                "ROE·마진·부채·PEG를 조회했습니다."
+            )
+        else:
+            st.caption("2단계: 기본 조건을 통과한 종목이 없어 상세 조회를 생략했습니다.")
+
+    mask = basic_mask.copy()
+    for column, low, high in detail_filters:
+        mask &= data[column].between(low, high, inclusive="both")
+
+    filtered = data[mask].sort_values("MarketCap", ascending=False)
+    st.caption(
+        f"조회 {len(data)}개 · 필터 통과 {len(filtered)}개 · "
+        f"시가총액 상위 {universe_size}개 기준"
+    )
+    if filtered.empty:
+        st.info("조건에 맞는 종목이 없습니다. 필터 범위를 넓혀 보세요.")
+        return
+
+    display_count = st.slider(
+        "표시 종목 수", min_value=10, max_value=50, value=20, step=10
+    )
+    view = filtered.head(display_count).copy()
+    view["시가총액"] = view["MarketCap"] / (1e9 if region == "US" else 1e12)
+    display_columns = [
+        "Code",
+        "Name",
+        "Market",
+        "시가총액",
+        "PER",
+        "PBR",
+        "ROE",
+        "OpMargin",
+        "DebtRatio",
+        "DividendYield",
+        "PEG",
+    ]
+    st.dataframe(
+        view[display_columns],
+        hide_index=True,
+        width="stretch",
+        column_config={
+            "시가총액": st.column_config.NumberColumn(
+                f"시가총액 ({cap_unit})", format="%.1f"
+            ),
+            "PER": st.column_config.NumberColumn(format="%.1f"),
+            "PBR": st.column_config.NumberColumn(format="%.2f"),
+            "ROE": st.column_config.NumberColumn("ROE (%)", format="%.1f"),
+            "OpMargin": st.column_config.NumberColumn("영업이익률 (%)", format="%.1f"),
+            "DebtRatio": st.column_config.NumberColumn("부채비율 (%)", format="%.1f"),
+            "DividendYield": st.column_config.NumberColumn(
+                "배당수익률 (%)", format="%.2f"
+            ),
+            "PEG": st.column_config.NumberColumn(format="%.2f"),
+        },
+    )
+
+    st.download_button(
+        "CSV 다운로드",
+        view[display_columns].to_csv(index=False).encode("utf-8-sig"),
+        file_name=f"screening_{region}.csv",
+        mime="text/csv",
+    )
+
+    if not view.empty:
+        labels = [
+            f"{row.Name} ({row.Code}) · {row.Market}"
+            for row in view.itertuples()
+        ]
+        choice = st.selectbox(
+            "종목 선택",
+            options=list(range(len(view))),
+            format_func=lambda index: labels[index],
+            key="screen_choice",
+        )
+        row = view.iloc[choice]
+        st.button(
+            "선택 종목 대시보드로 이동",
+            type="primary",
+            on_click=_open_screener_selection,
+            args=(str(row["Code"]), str(row["Name"]), str(row["Market"])),
+        )
+
+
 def main() -> None:
     selection = render_sidebar()
     if selection is None:
@@ -5710,6 +6305,7 @@ def main() -> None:
             """
             **제공 기능**
             - **대시보드**: 현재가, 시가총액, PER/PBR, 주가 추이, 실적·컨센서스
+            - **종목 스크리닝**: PER/PBR/ROE/마진/부채비율/배당/PEG 필터
             - **세부 재무 정보**: 손익계산서, 재무상태표, 현금흐름표, 주요 재무비율
             - **밸류에이션**: DCF(FCFF), RIM, EV/EBITDA와 민감도 분석
             - **계산기준**: 모델별 계산식, 입력 항목 설명, 데이터 출처
@@ -5719,6 +6315,11 @@ def main() -> None:
         return
 
     page, code, market = selection
+    if page == "종목 스크리닝":
+        render_screener()
+        _render_footer()
+        return
+
     if page == "계산기준":
         render_methodology()
         _render_footer()
