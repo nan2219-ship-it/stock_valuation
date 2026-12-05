@@ -302,6 +302,7 @@ def load_bundle(
     peers: tuple[str, ...] = (),
     industry: str = "",
     reuters_code: str = "",
+    cache_version: str = "2026-12-05",
 ) -> ds.StockBundle:
     return ds.build_bundle(
         code,
@@ -1455,6 +1456,7 @@ def get_bundle(code: str, market: str) -> ds.StockBundle | None:
             peers=peers,
             industry=industry,
             reuters_code=str(row.get("ReutersCode", "") or ""),
+            cache_version="2026-12-05",
         )
     except Exception as exc:
         st.error(f"데이터를 불러오는 중 오류가 발생했습니다: {type(exc).__name__} - {exc}")
@@ -4516,6 +4518,23 @@ World Bank (버핏 지수용 GDP)
                     chart = ds._fetch_yahoo_chart("NVDA")
                     annual, quarterly = ds.fetch_yahoo_fundamentals("NVDA")
                     naver = ds.fetch_naver_us_metrics("NVDA", "NVDA.O")
+                    bundle = ds.build_bundle(
+                        "NVDA",
+                        "NVIDIA",
+                        "US",
+                        0.0,
+                        0.0,
+                        0.0,
+                        peers=(),
+                        industry="",
+                        reuters_code="NVDA.O",
+                    )
+                    history = ds.build_valuation_history(bundle, 5)
+                per_rows = (
+                    int(history["PER"].notna().sum())
+                    if not history.empty and "PER" in history.columns
+                    else 0
+                )
                 diagnostic = pd.DataFrame(
                     [
                         {
@@ -4542,9 +4561,37 @@ World Bank (버핏 지수용 GDP)
                                 else "실패"
                             ),
                         },
+                        {
+                            "소스": "번들 주가",
+                            "상태": (
+                                f"{len(bundle.prices)}행"
+                                if bundle.prices is not None and not bundle.prices.empty
+                                else "실패"
+                            ),
+                        },
+                        {
+                            "소스": "번들 연간 재무",
+                            "상태": (
+                                f"{len(bundle.annual)}행"
+                                if bundle.annual is not None and not bundle.annual.empty
+                                else "실패"
+                            ),
+                        },
+                        {
+                            "소스": "PER/PBR 이력",
+                            "상태": f"{len(history)}행" if not history.empty else "실패",
+                        },
+                        {
+                            "소스": "PER 유효 행",
+                            "상태": f"{per_rows}행",
+                        },
                     ]
                 )
                 st.dataframe(diagnostic, hide_index=True, width="stretch")
+
+            if st.button("캐시 초기화 후 다시 조회", key="clear_bundle_cache"):
+                st.cache_data.clear()
+                st.rerun()
 
         st.markdown("**바로가기**")
         link_columns = st.columns(3)
