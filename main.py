@@ -5857,8 +5857,18 @@ def _screen_us_detail(code: str, shares: float, per: float) -> dict[str, object]
         if annual is not None and not annual.empty and "BasicEPS" in annual.columns
         else pd.Series(dtype=float)
     )
-    if eps_series.empty and pd.notna(net_income) and pd.notna(shares) and shares > 0:
-        eps_series = pd.Series([net_income / shares])
+    net_income_series = (
+        pd.to_numeric(annual["NetIncome"], errors="coerce").dropna()
+        if annual is not None and not annual.empty and "NetIncome" in annual.columns
+        else pd.Series(dtype=float)
+    )
+    if (
+        len(eps_series) < 2
+        and not net_income_series.empty
+        and pd.notna(shares)
+        and shares > 0
+    ):
+        eps_series = net_income_series / shares
     eps_series = eps_series[eps_series > 0]
     growth = float("nan")
     if len(eps_series) >= 2:
@@ -5877,6 +5887,7 @@ def _screen_us_detail(code: str, shares: float, per: float) -> dict[str, object]
         "OpMargin": operating_margin,
         "DebtRatio": debt_ratio,
         "PEG": peg,
+        "EPSGrowth": growth,
     }
 
 
@@ -5931,8 +5942,18 @@ def _screen_us_row(row: pd.Series) -> dict[str, object]:
         if annual is not None and not annual.empty and "BasicEPS" in annual.columns
         else pd.Series(dtype=float)
     )
-    if eps_series.empty and pd.notna(net_income) and pd.notna(shares) and shares > 0:
-        eps_series = pd.Series([net_income / shares])
+    net_income_series = (
+        pd.to_numeric(annual["NetIncome"], errors="coerce").dropna()
+        if annual is not None and not annual.empty and "NetIncome" in annual.columns
+        else pd.Series(dtype=float)
+    )
+    if (
+        len(eps_series) < 2
+        and not net_income_series.empty
+        and pd.notna(shares)
+        and shares > 0
+    ):
+        eps_series = net_income_series / shares
     eps_series = eps_series[eps_series > 0]
     growth = float("nan")
     if len(eps_series) >= 2:
@@ -6010,7 +6031,7 @@ def load_us_screening_details(
     with ThreadPoolExecutor(max_workers=4) as pool:
         results = list(pool.map(_safe, entries))
     frame = pd.DataFrame([item for item in results if item])
-    for column in ("ROE", "OpMargin", "DebtRatio", "PEG"):
+    for column in ("ROE", "OpMargin", "DebtRatio", "PEG", "EPSGrowth"):
         if column in frame.columns:
             frame[column] = pd.to_numeric(frame[column], errors="coerce")
     return frame
@@ -6106,7 +6127,7 @@ def render_screener() -> None:
     if region == "US":
         data = load_us_screening_basics(int(universe_size))
         if data is not None and not data.empty:
-            for column in ("ROE", "OpMargin", "DebtRatio", "PEG"):
+            for column in ("ROE", "OpMargin", "DebtRatio", "PEG", "EPSGrowth"):
                 data[column] = float("nan")
     else:
         data = load_screening_data(region, int(universe_size))
@@ -6205,6 +6226,28 @@ def render_screener() -> None:
                     errors="ignore",
                 ).merge(details, on="Code", how="left")
                 data["MarketCapDisplay"] = data["MarketCap"] / 1e9
+                if "ROE" in data.columns:
+                    derivable = (
+                        data["PER"].isna()
+                        & data["PBR"].notna()
+                        & data["ROE"].notna()
+                        & (data["ROE"] > 0)
+                    )
+                    data.loc[derivable, "PER"] = (
+                        data.loc[derivable, "PBR"]
+                        / (data.loc[derivable, "ROE"] / 100)
+                    )
+                if "EPSGrowth" in data.columns:
+                    peg_derivable = (
+                        data["PEG"].isna()
+                        & data["PER"].notna()
+                        & data["EPSGrowth"].notna()
+                        & (data["EPSGrowth"] > 0)
+                    )
+                    data.loc[peg_derivable, "PEG"] = (
+                        data.loc[peg_derivable, "PER"]
+                        / (data.loc[peg_derivable, "EPSGrowth"] * 100)
+                    )
                 basic_mask = pd.Series(True, index=data.index)
                 for column, low, high in active_filters:
                     if column in basic_columns:
@@ -6236,42 +6279,34 @@ def render_screener() -> None:
     )
     view = filtered.head(display_count).copy()
     view["시가총액"] = view["MarketCap"] / (1e9 if region == "US" else 1e12)
-    display_columns = [
-        "Code",
-        "Name",
-        "Market",
-        "시가총액",
-        "PER",
-        "PBR",
-        "ROE",
-        "OpMargin",
-        "DebtRatio",
-        "DividendYield",
-        "PEG",
-    ]
-    st.dataframe(
-        view[display_columns],
-        hide_index=True,
-        width="stretch",
-        column_config={
-            "시가총액": st.column_config.NumberColumn(
-                f"시가총액 ({cap_unit})", format="%.1f"
+
+    def _cell(value: float, digits: int = 1) -> str:
+        return "N/M" if pd.isna(value) else f"{value:,.{digits}f}"
+
+    table = pd.DataFrame(
+        {
+            "코드": view["Code"],
+            "종목명": view["Name"],
+            "시장": view["Market"],
+            f"시가총액({cap_unit})": view["시가총액"].map(
+                lambda value: _cell(value, 1)
             ),
-            "PER": st.column_config.NumberColumn(format="%.1f"),
-            "PBR": st.column_config.NumberColumn(format="%.2f"),
-            "ROE": st.column_config.NumberColumn("ROE (%)", format="%.1f"),
-            "OpMargin": st.column_config.NumberColumn("영업이익률 (%)", format="%.1f"),
-            "DebtRatio": st.column_config.NumberColumn("부채비율 (%)", format="%.1f"),
-            "DividendYield": st.column_config.NumberColumn(
-                "배당수익률 (%)", format="%.2f"
+            "PER": view["PER"].map(lambda value: _cell(value, 1)),
+            "PBR": view["PBR"].map(lambda value: _cell(value, 2)),
+            "ROE(%)": view["ROE"].map(lambda value: _cell(value, 1)),
+            "영업이익률(%)": view["OpMargin"].map(lambda value: _cell(value, 1)),
+            "부채비율(%)": view["DebtRatio"].map(lambda value: _cell(value, 1)),
+            "배당수익률(%)": view["DividendYield"].map(
+                lambda value: _cell(value, 2)
             ),
-            "PEG": st.column_config.NumberColumn(format="%.2f"),
-        },
+            "PEG": view["PEG"].map(lambda value: _cell(value, 2)),
+        }
     )
+    st.dataframe(table, hide_index=True, width="stretch")
 
     st.download_button(
         "CSV 다운로드",
-        view[display_columns].to_csv(index=False).encode("utf-8-sig"),
+        table.to_csv(index=False).encode("utf-8-sig"),
         file_name=f"screening_{region}.csv",
         mime="text/csv",
     )
