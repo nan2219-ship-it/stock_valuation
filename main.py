@@ -632,7 +632,21 @@ def compute_defaults(bundle: ds.StockBundle) -> dict[str, float]:
     )
     normalized_margin = float(np.clip(normalized_margin, -1.0, 1.0))
     da_pct = depreciation / revenue if pd.notna(revenue) and revenue > 0 else 0.0
-    capex_pct = capex / revenue if pd.notna(revenue) and revenue > 0 else 0.0
+    capex_pct_latest = capex / revenue if pd.notna(revenue) and revenue > 0 else 0.0
+    capex_ratios: list[float] = []
+    if annual is not None and not annual.empty:
+        for _, row in annual.tail(3).iterrows():
+            past_revenue = row.get("TotalRevenue")
+            past_capex = row.get("CapitalExpenditure")
+            if (
+                pd.notna(past_revenue)
+                and past_revenue > 0
+                and pd.notna(past_capex)
+            ):
+                capex_ratios.append(abs(float(past_capex)) / float(past_revenue))
+    capex_pct = (
+        float(np.mean(capex_ratios)) if len(capex_ratios) >= 2 else capex_pct_latest
+    )
 
     nwc_ratios: list[float] = []
     for _, row in annual.tail(3).iterrows():
@@ -991,6 +1005,8 @@ def compute_defaults(bundle: ds.StockBundle) -> dict[str, float]:
         "ebit_margin": ebit_margin,
         "da_pct": da_pct,
         "capex_pct": capex_pct,
+        "capex_pct_latest": capex_pct_latest,
+        "capex_pct_years": len(capex_ratios),
         "nwc_pct": nwc_pct,
         "roe": roe,
         "roe_terminal": roe_terminal,
@@ -1966,7 +1982,11 @@ def render_dashboard(bundle: ds.StockBundle) -> None:
         pass
 
     forecast_year = int(defaults["base_year"])
-    base_note = f"WACC {defaults['wacc'] * 100:.1f}% · g {defaults['terminal_growth'] * 100:.1f}%"
+    base_note = (
+        f"WACC {defaults['wacc'] * 100:.1f}% · "
+        f"g {defaults['terminal_growth'] * 100:.1f}% · "
+        f"CapEx 3년 평균 {defaults['capex_pct'] * 100:.1f}%"
+    )
     consensus_source = defaults.get("consensus_source", "Naver")
     if pd.notna(defaults.get("consensus_revenue", float("nan"))):
         dcf_note = (
@@ -2009,6 +2029,25 @@ def render_dashboard(bundle: ds.StockBundle) -> None:
             if result is not None
             else float("nan")
         )
+        dcf_invalid = (
+            label == "DCF (FCFF)"
+            and result is not None
+            and (
+                result_value <= 0
+                or getattr(result, "terminal_value", 0.0) <= 0
+            )
+        )
+        if dcf_invalid:
+            column.metric(
+                label,
+                "N/M",
+                help=(
+                    "FCFF 또는 계속가치가 음수라 DCF 적정가를 신뢰하기 어렵습니다. "
+                    "CapEx 정상화, 매뉴얼 모드, EV/EBITDA를 함께 확인하세요."
+                ),
+                border=True,
+            )
+            continue
         if result is None or pd.isna(result_value):
             if label == "RIM" and rim_unavailable:
                 help_text = (
@@ -2041,6 +2080,14 @@ def render_dashboard(bundle: ds.StockBundle) -> None:
                 help=note,
                 border=True,
             )
+
+    if dcf_result is not None and (
+        dcf_result.value_per_share <= 0 or dcf_result.terminal_value <= 0
+    ):
+        st.warning(
+            "DCF의 FCFF 또는 계속가치가 음수입니다. 최근 CapEx 급증이 반영된 결과일 수 있으므로 "
+            "3년 평균 CapEx, 정상화 마진, 매뉴얼 모드를 함께 확인하세요."
+        )
 
     if ev_result is None:
         fallbacks = [
