@@ -571,6 +571,11 @@ def compute_defaults(bundle: ds.StockBundle) -> dict[str, float]:
 
     revenue = _latest(annual, "TotalRevenue")
     if pd.isna(revenue):
+        gross_profit = _latest(annual, "GrossProfit")
+        cost_of_revenue = _latest(annual, "CostOfRevenue")
+        if pd.notna(gross_profit) and pd.notna(cost_of_revenue):
+            revenue = gross_profit + cost_of_revenue
+    if pd.isna(revenue):
         revenue = _naver_actual(bundle, "매출액") * 1e8
 
     ebit = _latest(annual, "OperatingIncome")

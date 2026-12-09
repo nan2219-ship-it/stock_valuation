@@ -81,6 +81,7 @@ MOBILE_HEADERS = {
 # Yahoo fundamentals-timeseries field names. Missing fields are simply skipped.
 YAHOO_FIELDS = [
     "TotalRevenue",
+    "CostOfRevenue",
     "GrossProfit",
     "OperatingIncome",
     "EBITDA",
@@ -291,8 +292,12 @@ def _get_krx_listing_from_cache(max_lookback_days: int = 14) -> pd.DataFrame | N
         except Exception:
             continue
         if not df.empty:
-            marcap = pd.to_numeric(df.get("Marcap"), errors="coerce")
-            if marcap is not None and marcap.notna().any():
+            marcap = (
+                pd.to_numeric(df["Marcap"], errors="coerce")
+                if "Marcap" in df.columns
+                else None
+            )
+            if isinstance(marcap, pd.Series) and marcap.notna().any():
                 return df
     return None
 
@@ -840,6 +845,21 @@ def _fetch_yahoo_period(symbol: str, period: str) -> pd.DataFrame:
             if not older.empty:
                 df = pd.concat([older, df])
                 df = df[~df.index.duplicated(keep="last")].sort_index()
+
+    # Yahoo sometimes omits TotalRevenue; GrossProfit + CostOfRevenue equals it.
+    if (
+        not df.empty
+        and "GrossProfit" in df.columns
+        and "CostOfRevenue" in df.columns
+    ):
+        derived = pd.to_numeric(df["GrossProfit"], errors="coerce") + pd.to_numeric(
+            df["CostOfRevenue"], errors="coerce"
+        )
+        if "TotalRevenue" in df.columns:
+            revenue = pd.to_numeric(df["TotalRevenue"], errors="coerce")
+            df["TotalRevenue"] = revenue.fillna(derived)
+        else:
+            df["TotalRevenue"] = derived
     return df
 
 
@@ -1693,10 +1713,12 @@ def build_valuation_history(bundle: StockBundle, years: int = 5) -> pd.DataFrame
     # --- trailing 12M sales per share (P/S history) ----------------------
     if bundle.quarterly is not None and not bundle.quarterly.empty:
         quarterly_sorted = bundle.quarterly.sort_index()
-        revenues = pd.to_numeric(
-            quarterly_sorted.get("TotalRevenue"), errors="coerce"
+        revenues = (
+            pd.to_numeric(quarterly_sorted["TotalRevenue"], errors="coerce")
+            if "TotalRevenue" in quarterly_sorted.columns
+            else None
         )
-        if revenues is not None:
+        if isinstance(revenues, pd.Series):
             for position, (date, row) in enumerate(quarterly_sorted.iterrows()):
                 window = revenues.iloc[max(0, position - 3) : position + 1].dropna()
                 if len(window) < 4:
