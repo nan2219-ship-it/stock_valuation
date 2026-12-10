@@ -529,6 +529,30 @@ def _series(df: pd.DataFrame | None, column: str) -> pd.Series:
     return pd.to_numeric(df[column], errors="coerce")
 
 
+def _ebitda_series(frame: pd.DataFrame | None) -> pd.Series:
+    """EBITDA series, falling back to OperatingIncome + D&A when Yahoo omits it."""
+    if frame is None or frame.empty:
+        return pd.Series(dtype=float)
+    index = frame.index
+    ebitda = (
+        pd.to_numeric(frame["EBITDA"], errors="coerce")
+        if "EBITDA" in frame.columns
+        else pd.Series(float("nan"), index=index, dtype=float)
+    )
+    ebit = (
+        pd.to_numeric(frame["OperatingIncome"], errors="coerce")
+        if "OperatingIncome" in frame.columns
+        else pd.Series(float("nan"), index=index, dtype=float)
+    )
+    depreciation = (
+        pd.to_numeric(frame["ReconciledDepreciation"], errors="coerce")
+        if "ReconciledDepreciation" in frame.columns
+        else pd.Series(float("nan"), index=index, dtype=float)
+    )
+    derived = ebit + depreciation
+    return ebitda.fillna(derived).dropna().sort_index()
+
+
 def _naver_actual(bundle: ds.StockBundle, item: str) -> float:
     df = bundle.naver_annual
     if df is None or df.empty or item not in df.index:
@@ -593,9 +617,12 @@ def compute_defaults(bundle: ds.StockBundle) -> dict[str, float]:
     capex = _latest(annual, "CapitalExpenditure")
     capex = abs(capex) if pd.notna(capex) else 0.0
 
-    ebitda = _latest(annual, "EBITDA")
-    if pd.isna(ebitda):
-        ebitda = ebit + depreciation
+    annual_ebitda_series = _ebitda_series(annual)
+    ebitda = (
+        float(annual_ebitda_series.iloc[-1])
+        if not annual_ebitda_series.empty
+        else ebit + depreciation
+    )
 
     equity = _latest_any([quarterly, annual], "StockholdersEquity")
     if pd.isna(equity):
@@ -738,20 +765,21 @@ def compute_defaults(bundle: ds.StockBundle) -> dict[str, float]:
 
     # --- LTM / 정상화 EBITDA ---------------------------------------------
     ebitda_ltm = ebitda
-    if quarterly is not None and not quarterly.empty and "EBITDA" in quarterly.columns:
-        ltm = pd.to_numeric(quarterly["EBITDA"], errors="coerce").dropna().sort_index().tail(4)
-        if len(ltm) == 4:
-            ebitda_ltm = float(ltm.sum())
+    quarterly_ebitda = _ebitda_series(quarterly)
+    if len(quarterly_ebitda) >= 4:
+        ebitda_ltm = float(quarterly_ebitda.tail(4).sum())
 
-    ebitda_series = _series(annual, "EBITDA").dropna().sort_index().tail(3)
-    ebitda_3y = float(ebitda_series.mean()) if len(ebitda_series) >= 2 else ebitda
+    ebitda_3y = (
+        float(annual_ebitda_series.tail(3).mean())
+        if len(annual_ebitda_series) >= 2
+        else ebitda
+    )
 
     # 5-year mid-cycle EBITDA: average margin applied to current revenue.
     ebitda_margins: list[float] = []
-    if annual is not None and not annual.empty:
-        for _, row in annual.tail(5).iterrows():
-            past_revenue = row.get("TotalRevenue")
-            past_ebitda = row.get("EBITDA")
+    if annual is not None and not annual.empty and "TotalRevenue" in annual.columns:
+        for date, past_ebitda in annual_ebitda_series.tail(5).items():
+            past_revenue = annual.loc[date, "TotalRevenue"]
             if (
                 pd.notna(past_revenue)
                 and past_revenue > 0
