@@ -81,6 +81,7 @@ MOBILE_HEADERS = {
 # Yahoo fundamentals-timeseries field names. Missing fields are simply skipped.
 YAHOO_FIELDS = [
     "TotalRevenue",
+    "OperatingRevenue",
     "CostOfRevenue",
     "GrossProfit",
     "OperatingIncome",
@@ -846,20 +847,31 @@ def _fetch_yahoo_period(symbol: str, period: str) -> pd.DataFrame:
                 df = pd.concat([older, df])
                 df = df[~df.index.duplicated(keep="last")].sort_index()
 
-    # Yahoo sometimes omits TotalRevenue; GrossProfit + CostOfRevenue equals it.
-    if (
-        not df.empty
-        and "GrossProfit" in df.columns
-        and "CostOfRevenue" in df.columns
-    ):
-        derived = pd.to_numeric(df["GrossProfit"], errors="coerce") + pd.to_numeric(
-            df["CostOfRevenue"], errors="coerce"
+    # Yahoo sometimes omits TotalRevenue; OperatingRevenue or GrossProfit +
+    # CostOfRevenue provides the same figure.
+    if not df.empty:
+        has_revenue = any(
+            column in df.columns
+            for column in ("TotalRevenue", "OperatingRevenue")
         )
-        if "TotalRevenue" in df.columns:
-            revenue = pd.to_numeric(df["TotalRevenue"], errors="coerce")
-            df["TotalRevenue"] = revenue.fillna(derived)
-        else:
-            df["TotalRevenue"] = derived
+        revenue = (
+            pd.to_numeric(df["TotalRevenue"], errors="coerce")
+            if "TotalRevenue" in df.columns
+            else pd.Series(float("nan"), index=df.index, dtype=float)
+        )
+        if "OperatingRevenue" in df.columns:
+            revenue = revenue.fillna(
+                pd.to_numeric(df["OperatingRevenue"], errors="coerce")
+            )
+            has_revenue = True
+        if "GrossProfit" in df.columns and "CostOfRevenue" in df.columns:
+            derived = pd.to_numeric(
+                df["GrossProfit"], errors="coerce"
+            ) + pd.to_numeric(df["CostOfRevenue"], errors="coerce")
+            revenue = revenue.fillna(derived)
+            has_revenue = True
+        if has_revenue:
+            df["TotalRevenue"] = revenue
     return df
 
 

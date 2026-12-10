@@ -595,6 +595,8 @@ def compute_defaults(bundle: ds.StockBundle) -> dict[str, float]:
 
     revenue = _latest(annual, "TotalRevenue")
     if pd.isna(revenue):
+        revenue = _latest(annual, "OperatingRevenue")
+    if pd.isna(revenue):
         gross_profit = _latest(annual, "GrossProfit")
         cost_of_revenue = _latest(annual, "CostOfRevenue")
         if pd.notna(gross_profit) and pd.notna(cost_of_revenue):
@@ -625,6 +627,15 @@ def compute_defaults(bundle: ds.StockBundle) -> dict[str, float]:
     )
 
     equity = _latest_any([quarterly, annual], "StockholdersEquity")
+    if pd.isna(equity):
+        total_assets = _latest_any([quarterly, annual], "TotalAssets")
+        total_liabilities = _latest_any(
+            [quarterly, annual], "TotalLiabilitiesNetMinorityInterest"
+        )
+        if pd.isna(total_liabilities):
+            total_liabilities = _latest_any([quarterly, annual], "TotalLiabilities")
+        if pd.notna(total_assets) and pd.notna(total_liabilities):
+            equity = total_assets - total_liabilities
     if pd.isna(equity):
         bps = metrics.get("bps", float("nan"))
         if pd.notna(bps) and pd.notna(shares):
@@ -816,6 +827,8 @@ def compute_defaults(bundle: ds.StockBundle) -> dict[str, float]:
 
     # --- consensus anchors for RIM / EV/EBITDA ---------------------------
     equity_annual = _latest(annual, "StockholdersEquity")
+    if pd.isna(equity_annual) or equity_annual <= 0:
+        equity_annual = equity
     if us_consensus:
         consensus_net_income = float(
             us_consensus.get("net_income", float("nan"))
