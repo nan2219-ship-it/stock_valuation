@@ -24,6 +24,9 @@ import requests
 
 NAVER_API = "https://m.stock.naver.com/api/stock"
 NAVER_US_API = "https://api.stock.naver.com/stock"
+NAVER_STOCK_API = "https://stock.naver.com/api/securityService/stock"
+NAVER_FINANCE_API = "https://stock.naver.com/api/securityService/stock/finance"
+NAVER_DOMESTIC_API = "https://stock.naver.com/api/stockSecurity/items/v2/domestic"
 YAHOO_TS = "https://query1.finance.yahoo.com/ws/fundamentals-timeseries/v1/finance/timeseries"
 
 # FinanceDataReader's KRX listing is a dated CSV snapshot published on GitHub.
@@ -131,6 +134,7 @@ class StockProfile:
     low_52w: float = float("nan")
     currency: str = "KRW"
     industry: str = ""
+    reuters_code: str = ""
 
 
 @dataclass
@@ -143,6 +147,8 @@ class StockBundle:
     naver_consensus: set[str] = field(default_factory=set)
     naver_quarterly_consensus: set[str] = field(default_factory=set)
     metrics: dict[str, float] = field(default_factory=dict)
+    # Latest Naver worldstock financial snapshot (US fallback only).
+    naver_us_financials: dict[str, float] = field(default_factory=dict)
     prices: pd.DataFrame = field(default_factory=pd.DataFrame)
     trailing_eps: pd.Series = field(default_factory=pd.Series)
     # Generic consensus snapshot in native currency (currently Yahoo/US).
@@ -763,6 +769,153 @@ def fetch_naver_finance(code: str, period: str = "annual") -> tuple[pd.DataFrame
 
 
 # ---------------------------------------------------------------------------
+# Naver worldstock financials (US fallback)
+# ---------------------------------------------------------------------------
+def _naver_finance_table(
+    reuters_code: str, statement: str, period: str = "annual"
+) -> tuple[dict[str, dict[str, float]], list[dict], str]:
+    url = f"{NAVER_FINANCE_API}/{statement}/{period}"
+    response = requests.get(
+        url,
+        params={"reutersCode": reuters_code},
+        headers=HEADERS,
+        timeout=TIMEOUT,
+    )
+    response.raise_for_status()
+    payload = response.json()
+    table: dict[str, dict[str, float]] = {}
+    for row in payload.get("rowList") or []:
+        title = row.get("title")
+        if not title:
+            continue
+        table[title] = {
+            key: _to_float((cell or {}).get("value"))
+            for key, cell in (row.get("columns") or {}).items()
+        }
+    return table, payload.get("trTitleList") or [], str(payload.get("unit") or "")
+
+
+def _latest_finance_key(
+    titles: list[dict], prefer_ttm: bool = False
+) -> str | None:
+    if prefer_ttm:
+        for item in titles:
+            if item.get("key") == "last12month":
+                return "last12month"
+    keys = [
+        str(item.get("key"))
+        for item in titles
+        if str(item.get("isConsensus", "N")).upper() == "N"
+        and item.get("key") not in (None, "last12month")
+    ]
+    return max(keys) if keys else None
+
+
+def fetch_naver_us_financials(
+    reuters_code: str, period: str = "annual"
+) -> dict[str, float]:
+    """Latest Naver worldstock financial snapshot, used only to fill Yahoo gaps."""
+    if not reuters_code:
+        return {}
+    try:
+        income, income_titles, unit = _naver_finance_table(
+            reuters_code, "income", period
+        )
+        balance, balance_titles, _ = _naver_finance_table(
+            reuters_code, "balance", period
+        )
+        cash, cash_titles, _ = _naver_finance_table(reuters_code, "cash", period)
+        ratios, ratio_titles, _ = _naver_finance_table(reuters_code, "ratios", period)
+    except Exception:
+        return {}
+
+    if not unit.upper().startswith("USD"):
+        return {}
+
+    annual_key = _latest_finance_key(income_titles)
+    balance_key = _latest_finance_key(balance_titles) or annual_key
+    cash_key = _latest_finance_key(cash_titles) or annual_key
+    ratio_key = _latest_finance_key(ratio_titles, prefer_ttm=True)
+    if not annual_key:
+        return {}
+
+    def value(
+        table: dict[str, dict[str, float]], title: str, key: str | None, scale: float = 1.0
+    ) -> float:
+        if key is None:
+            return float("nan")
+        raw = table.get(title, {}).get(key, float("nan"))
+        return float(raw) * scale if pd.notna(raw) else float("nan")
+
+    snapshot: dict[str, float] = {
+        "TotalRevenue": value(income, "매출", annual_key, 1e6),
+        "OperatingIncome": value(income, "영업이익", annual_key, 1e6),
+        "NetIncome": value(income, "순이익", annual_key, 1e6),
+        "StockholdersEquity": value(balance, "총 자본", balance_key, 1e6),
+        "TotalAssets": value(balance, "자산", balance_key, 1e6),
+        "TotalLiabilitiesNetMinorityInterest": value(
+            balance, "총 부채", balance_key, 1e6
+        ),
+        "CurrentAssets": value(balance, "유동자산", balance_key, 1e6),
+        "CurrentLiabilities": value(balance, "유동부채", balance_key, 1e6),
+        "TotalDebt": value(balance, "부채", balance_key, 1e6),
+        "CashCashEquivalentsAndShortTermInvestments": value(
+            balance, "현금 및 단기투자자산", balance_key, 1e6
+        ),
+        "BasicAverageShares": value(balance, "보통주발행(백만 주)", balance_key, 1e6),
+        "CapitalExpenditure": value(cash, "자본적지출", cash_key, 1e6),
+        "EBITDA": value(ratios, "EBITDA", ratio_key, 1e6),
+        "BasicEPS": value(ratios, "EPS", ratio_key),
+        "BPS": value(ratios, "BPS", ratio_key),
+        "PER": value(ratios, "PER", ratio_key),
+        "PBR": value(ratios, "PBR", ratio_key),
+        "ROE": value(ratios, "ROE", ratio_key) / 100,
+        "DebtRatio": value(ratios, "부채비율", ratio_key) / 100,
+        "OperatingMargin": value(ratios, "영업이익마진율", ratio_key) / 100,
+        "DividendYield": value(ratios, "배당수익률", ratio_key) / 100,
+    }
+    depreciation = value(
+        cash, "감가상각비/감모상각비", cash_key, 1e6
+    )
+    if pd.isna(depreciation):
+        depreciation = value(income, "감가상각비", annual_key, 1e6)
+    snapshot["ReconciledDepreciation"] = depreciation
+    return {
+        key: value
+        for key, value in snapshot.items()
+        if pd.notna(value)
+    }
+
+
+def fetch_naver_us_overview(reuters_code: str) -> dict:
+    """Company overview from Naver worldstock."""
+    try:
+        return _get_json(
+            f"{NAVER_STOCK_API}/overview?reutersCode={reuters_code}", HEADERS
+        )
+    except Exception:
+        return {}
+
+
+def fetch_naver_us_consensus(reuters_code: str) -> dict:
+    """Analyst consensus (recommendation mean and target price) from Naver."""
+    try:
+        return _get_json(
+            f"{NAVER_STOCK_API}/{reuters_code}/consensus", HEADERS
+        )
+    except Exception:
+        return {}
+
+
+def fetch_naver_domestic_consensus(code: str) -> dict:
+    """Analyst consensus for a Korean stock from Naver."""
+    try:
+        return _get_json(f"{NAVER_DOMESTIC_API}/{code}/consensus", HEADERS)
+    except Exception:
+        return {}
+
+
+# ---------------------------------------------------------------------------
 # Yahoo Finance detailed statements
 # ---------------------------------------------------------------------------
 def _fetch_yahoo_types(
@@ -1310,6 +1463,7 @@ def build_bundle(
     consensus_estimates: list[dict] = []
     industry_per = float("nan")
     industry_pbr = float("nan")
+    naver_financials: dict[str, float] = {}
 
     if is_us:
         symbol = str(code).upper()
@@ -1325,6 +1479,9 @@ def build_bundle(
         trailing_eps = fetch_yahoo_trailing_eps(symbol)
         quote = fetch_yahoo_quote(symbol)
         naver_quote = fetch_naver_us_metrics(symbol, reuters_code)
+        naver_financials = (
+            fetch_naver_us_financials(reuters_code) if reuters_code else {}
+        )
         if naver_quote:
             # Yahoo quoteSummary is blocked from some cloud IPs; keep its values
             # when present and fill the gaps from Naver.
@@ -1528,6 +1685,7 @@ def build_bundle(
         low_52w=metrics.get("low_52w", float("nan")),
         currency=currency,
         industry=industry,
+        reuters_code=reuters_code if is_us else code,
     )
     return StockBundle(
         profile=profile,
@@ -1538,6 +1696,7 @@ def build_bundle(
         naver_consensus=consensus,
         naver_quarterly_consensus=quarterly_consensus,
         metrics=metrics,
+        naver_us_financials=naver_financials,
         prices=prices,
         trailing_eps=trailing_eps,
         consensus=consensus_data,

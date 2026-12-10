@@ -12,6 +12,7 @@ from __future__ import annotations
 from dataclasses import replace
 from concurrent.futures import ThreadPoolExecutor
 import html
+import re
 
 import numpy as np
 import pandas as pd
@@ -586,12 +587,19 @@ def compute_defaults(bundle: ds.StockBundle) -> dict[str, float]:
     """Derive sensible valuation defaults from the latest statements."""
     annual, quarterly = bundle.annual, bundle.quarterly
     profile, metrics = bundle.profile, bundle.metrics
+    naver_us = getattr(bundle, "naver_us_financials", {}) or {}
+
+    def naver_us_value(key: str) -> float:
+        value = naver_us.get(key, float("nan"))
+        return float(value) if pd.notna(value) else float("nan")
 
     shares = profile.shares
     if pd.isna(shares) or shares <= 0:
         shares = _latest(annual, "DilutedAverageShares")
     if (pd.isna(shares) or shares <= 0) and pd.notna(profile.market_cap) and pd.notna(profile.price) and profile.price > 0:
         shares = profile.market_cap / profile.price
+    if pd.isna(shares) or shares <= 0:
+        shares = naver_us_value("BasicAverageShares")
 
     revenue = _latest(annual, "TotalRevenue")
     if pd.isna(revenue):
@@ -603,20 +611,30 @@ def compute_defaults(bundle: ds.StockBundle) -> dict[str, float]:
             revenue = gross_profit + cost_of_revenue
     if pd.isna(revenue):
         revenue = _naver_actual(bundle, "매출액") * 1e8
+    if pd.isna(revenue):
+        revenue = naver_us_value("TotalRevenue")
 
     ebit = _latest(annual, "OperatingIncome")
     if pd.isna(ebit):
         ebit = _naver_actual(bundle, "영업이익") * 1e8
+    if pd.isna(ebit):
+        ebit = naver_us_value("OperatingIncome")
 
     net_income = _latest(annual, "NetIncome")
     if pd.isna(net_income):
         net_income = _naver_actual(bundle, "당기순이익") * 1e8
+    if pd.isna(net_income):
+        net_income = naver_us_value("NetIncome")
 
     depreciation = _latest(annual, "ReconciledDepreciation")
+    if pd.isna(depreciation):
+        depreciation = naver_us_value("ReconciledDepreciation")
     if pd.isna(depreciation):
         depreciation = 0.0
 
     capex = _latest(annual, "CapitalExpenditure")
+    if pd.isna(capex):
+        capex = naver_us_value("CapitalExpenditure")
     capex = abs(capex) if pd.notna(capex) else 0.0
 
     annual_ebitda_series = _ebitda_series(annual)
@@ -625,6 +643,8 @@ def compute_defaults(bundle: ds.StockBundle) -> dict[str, float]:
         if not annual_ebitda_series.empty
         else ebit + depreciation
     )
+    if pd.isna(ebitda):
+        ebitda = naver_us_value("EBITDA")
 
     equity = _latest_any([quarterly, annual], "StockholdersEquity")
     if pd.isna(equity):
@@ -640,16 +660,22 @@ def compute_defaults(bundle: ds.StockBundle) -> dict[str, float]:
         bps = metrics.get("bps", float("nan"))
         if pd.notna(bps) and pd.notna(shares):
             equity = bps * shares
+    if pd.isna(equity):
+        equity = naver_us_value("StockholdersEquity")
 
     debt = _latest_any([quarterly, annual], "TotalDebt")
     if pd.isna(debt):
         debt_ratio = _naver_actual(bundle, "부채비율")
         if pd.notna(debt_ratio) and pd.notna(equity):
             debt = equity * debt_ratio / 100
+    if pd.isna(debt):
+        debt = naver_us_value("TotalDebt")
 
     cash = _latest_any([quarterly, annual], "CashCashEquivalentsAndShortTermInvestments")
     if pd.isna(cash):
         cash = _latest_any([quarterly, annual], "CashAndCashEquivalents")
+    if pd.isna(cash):
+        cash = naver_us_value("CashCashEquivalentsAndShortTermInvestments")
     if pd.isna(cash):
         cash = 0.0
 
@@ -816,12 +842,16 @@ def compute_defaults(bundle: ds.StockBundle) -> dict[str, float]:
     )
     if pd.isna(roe):
         roe = _naver_actual(bundle, "ROE") / 100
+    if pd.isna(roe):
+        roe = naver_us_value("ROE")
     roe = _clip(roe, -0.20, 0.60, 0.10)
 
     dps = metrics.get("dividend", float("nan"))
     eps = _naver_actual(bundle, "EPS")
     if pd.isna(eps):
         eps = metrics.get("eps", float("nan"))
+    if pd.isna(eps):
+        eps = naver_us_value("BasicEPS")
     payout = dps / eps if pd.notna(dps) and pd.notna(eps) and eps > 0 else 0.20
     payout = _clip(payout, 0.0, 1.0, 0.20)
 
@@ -1403,7 +1433,7 @@ def render_sidebar() -> tuple[str, str, str] | None:
     st.sidebar.title("📈 Stock Valuation")
     page = st.sidebar.radio(
         "페이지",
-        ["대시보드", "종목 스크리닝", "세부 재무 정보", "밸류에이션", "계산기준"],
+        ["대시보드", "기업 개요", "종목 스크리닝", "세부 재무 정보", "밸류에이션", "계산기준"],
         key="page",
     )
 
@@ -1780,6 +1810,11 @@ def render_dashboard(bundle: ds.StockBundle) -> None:
 
     st.title("Financial Reporting and Valuation")
     st.caption(f"{profile.name} ({profile.code}) · {profile.market}")
+    st.button(
+        "🏢 기업 개요 · 컨센서스 보기",
+        on_click=_open_company_overview,
+        key=f"overview_button_{profile.code}",
+    )
 
     prices = bundle.prices
     if prices is not None and not prices.empty and "Close" in prices.columns and len(prices) >= 2:
@@ -6424,6 +6459,124 @@ def render_screener() -> None:
         )
 
 
+@st.cache_data(ttl=3600, show_spinner=False)
+def load_company_overview(region: str, reuters_code: str) -> dict:
+    if region == "US" and reuters_code:
+        return ds.fetch_naver_us_overview(reuters_code)
+    return {}
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def load_company_consensus(region: str, code: str, reuters_code: str) -> dict:
+    if region == "US" and reuters_code:
+        return ds.fetch_naver_us_consensus(reuters_code)
+    return ds.fetch_naver_domestic_consensus(code)
+
+
+def _clean_company_summary(raw: str) -> str:
+    text = str(raw or "")
+    text = text.replace("<br>", "\n").replace("<br/>", "\n").replace("<br />", "\n")
+    text = re.sub(r"<[^>]+>", "", text)
+    return html.unescape(text).strip()
+
+
+def _recommendation_label(score: float) -> str:
+    if pd.isna(score):
+        return "-"
+    if score <= 1.5:
+        return "적극 매도"
+    if score <= 2.5:
+        return "매도"
+    if score <= 3.5:
+        return "중립"
+    if score <= 4.5:
+        return "매수"
+    return "적극 매수"
+
+
+def _open_company_overview() -> None:
+    st.session_state["page"] = "기업 개요"
+
+
+def render_company_overview(bundle: ds.StockBundle) -> None:
+    profile = bundle.profile
+    _set_currency(profile.currency)
+    region = "US" if str(profile.market).upper() == "US" else "KR"
+    reuters_code = getattr(profile, "reuters_code", "") or ""
+
+    st.title("🏢 기업 개요 · 컨센서스")
+    st.caption(f"{profile.name} ({profile.code}) · {profile.market}")
+
+    overview = load_company_overview(region, reuters_code)
+    consensus = load_company_consensus(region, profile.code, reuters_code)
+
+    if region == "US":
+        company_name = overview.get("companyNameEng") or overview.get("companyName") or profile.name
+        summary = _clean_company_summary(overview.get("summary", ""))
+        score = pd.to_numeric(consensus.get("recommMean"), errors="coerce")
+        target_mean = pd.to_numeric(consensus.get("priceTargetMean"), errors="coerce")
+        target_high = pd.to_numeric(consensus.get("priceTargetHigh"), errors="coerce")
+        target_low = pd.to_numeric(consensus.get("priceTargetLow"), errors="coerce")
+        consensus_date = consensus.get("createDate") or "-"
+        currency = (consensus.get("currencyType") or {}).get("code") or profile.currency
+    else:
+        company_name = profile.name
+        summary = ""
+        score = pd.to_numeric(consensus.get("investmentOpinionMean"), errors="coerce")
+        target_mean = pd.to_numeric(consensus.get("targetPriceMean"), errors="coerce")
+        target_high = float("nan")
+        target_low = float("nan")
+        consensus_date = consensus.get("createdDateKst") or "-"
+        currency = "KRW"
+
+    if region == "US" and not overview:
+        st.info("네이버 기업 개요를 불러오지 못했습니다.")
+    st.subheader(company_name)
+    if summary:
+        st.write(summary)
+    elif region == "US":
+        st.caption("기업 개요 설명이 제공되지 않습니다.")
+
+    st.divider()
+    st.subheader("애널리스트 컨센서스")
+    if not consensus or pd.isna(score):
+        st.info("컨센서스 데이터가 없습니다.")
+    else:
+        label = _recommendation_label(score)
+        columns = st.columns(4)
+        columns[0].metric(
+            "투자의견", f"{label} · {score:.2f}", border=True
+        )
+        columns[1].metric("목표주가 평균", fmt_price(target_mean), border=True)
+        columns[2].metric("목표주가 최고", fmt_price(target_high), border=True)
+        columns[3].metric("목표주가 최저", fmt_price(target_low), border=True)
+
+        upside = (
+            target_mean / profile.price - 1
+            if pd.notna(target_mean) and pd.notna(profile.price) and profile.price > 0
+            else float("nan")
+        )
+        caption_columns = st.columns(3)
+        caption_columns[0].metric("현재가", fmt_price(profile.price), border=True)
+        caption_columns[1].metric(
+            "평균 목표가 대비", fmt_pct(upside, signed=True), border=True
+        )
+        caption_columns[2].metric("컨센서스 기준일", str(consensus_date), border=True)
+        st.caption(
+            "투자의견은 1(적극 매도)~5(적극 매수) 척도입니다. "
+            f"통화: {currency}"
+        )
+
+    if region == "US" and reuters_code:
+        naver_url = (
+            "https://stock.naver.com/worldstock/stock/"
+            f"{reuters_code}/finance/overview"
+        )
+    else:
+        naver_url = f"https://finance.naver.com/item/main.naver?code={profile.code}"
+    st.link_button("네이버 증권에서 원문 보기", naver_url, width="stretch")
+
+
 def main() -> None:
     selection = render_sidebar()
     if selection is None:
@@ -6459,6 +6612,8 @@ def main() -> None:
 
     if page == "대시보드":
         render_dashboard(bundle)
+    elif page == "기업 개요":
+        render_company_overview(bundle)
     elif page == "세부 재무 정보":
         render_financials(bundle)
     elif page == "밸류에이션":
