@@ -1405,16 +1405,183 @@ def _band_zone(pct_b: float) -> tuple[str, str]:
     if pct_b is None or pd.isna(pct_b):
         return "-", "#6B7280"
     if pct_b >= 1:
-        return "상단 이탈", "#DC2626"
+        return "상단 밴드 이탈", "#DC2626"
     if pct_b >= 0.8:
-        return "상단 근접", "#F59E0B"
+        return "상단 밴드 근접", "#F59E0B"
     if pct_b >= 0.5:
         return "중간~상단", "#16A34A"
     if pct_b >= 0.2:
         return "중간~하단", "#6B7280"
     if pct_b >= 0:
-        return "하단 근접", "#2563EB"
-    return "하단 이탈", "#1D4ED8"
+        return "하단 밴드 근접", "#2563EB"
+    return "하단 밴드 이탈", "#1D4ED8"
+
+
+def _atr(prices: pd.DataFrame, period: int = 14) -> float:
+    close = pd.to_numeric(prices["Close"], errors="coerce")
+    high = (
+        pd.to_numeric(prices["High"], errors="coerce")
+        if "High" in prices.columns
+        else close
+    )
+    low = (
+        pd.to_numeric(prices["Low"], errors="coerce")
+        if "Low" in prices.columns
+        else close
+    )
+    previous = close.shift(1)
+    true_range = pd.concat(
+        [(high - low).abs(), (high - previous).abs(), (low - previous).abs()],
+        axis=1,
+    ).max(axis=1)
+    atr = true_range.rolling(period, min_periods=5).mean()
+    if not atr.empty and pd.notna(atr.iloc[-1]):
+        return float(atr.iloc[-1])
+    fallback = float(close.std()) if len(close) > 1 else float("nan")
+    return fallback if pd.notna(fallback) else 0.0
+
+
+def _pivot_points(
+    prices: pd.DataFrame, order: int = 5
+) -> tuple[list[tuple[pd.Timestamp, float]], list[tuple[pd.Timestamp, float]]]:
+    """Major swing highs/lows using candle tails when OHLC is available."""
+    close = pd.to_numeric(prices["Close"], errors="coerce")
+    high = (
+        pd.to_numeric(prices["High"], errors="coerce")
+        if "High" in prices.columns
+        else close
+    )
+    low = (
+        pd.to_numeric(prices["Low"], errors="coerce")
+        if "Low" in prices.columns
+        else close
+    )
+    window = order * 2 + 1
+    is_high = high.eq(high.rolling(window, center=True).max()).fillna(False)
+    is_low = low.eq(low.rolling(window, center=True).min()).fillna(False)
+    highs = [
+        (pd.Timestamp(index), float(high.loc[index]))
+        for index in prices.index[is_high]
+    ]
+    lows = [
+        (pd.Timestamp(index), float(low.loc[index]))
+        for index in prices.index[is_low]
+    ]
+    return highs, lows
+
+
+def _cluster_zones(
+    points: list[tuple[pd.Timestamp, float]],
+    atr_value: float,
+    tolerance_pct: float = 0.015,
+) -> list[dict[str, object]]:
+    """Group pivot prices into support/resistance bands (two touches minimum)."""
+    if not points:
+        return []
+    tolerance = max(atr_value * 0.9, 0.0)
+    clusters: list[dict[str, object]] = []
+    for date, price in sorted(points, key=lambda item: item[1]):
+        placed = False
+        for cluster in clusters:
+            mid = float(cluster["mid"])
+            if abs(price - mid) <= max(mid * tolerance_pct, tolerance):
+                cluster["points"].append((date, price))
+                prices = [value for _, value in cluster["points"]]
+                cluster["mid"] = float(np.mean(prices))
+                placed = True
+                break
+        if not placed:
+            clusters.append({"mid": price, "points": [(date, price)]})
+    zones: list[dict[str, object]] = []
+    for cluster in clusters:
+        cluster_points = cluster["points"]
+        if len(cluster_points) < 2:
+            continue
+        prices = [value for _, value in cluster_points]
+        mid = float(np.mean(prices))
+        half = max(mid * 0.005, atr_value * 0.35)
+        zones.append(
+            {
+                "low": min(min(prices), mid - half),
+                "high": max(max(prices), mid + half),
+                "mid": mid,
+                "touches": len(cluster_points),
+                "last": max(date for date, _ in cluster_points),
+            }
+        )
+    return zones
+
+
+def _best_trendline(
+    points: list[tuple[pd.Timestamp, float]],
+    atr_value: float,
+    ascending: bool,
+) -> dict[str, object] | None:
+    """Best line through pivots that respects price and has 2+ touches."""
+    if len(points) < 2 or atr_value <= 0:
+        return None
+    points = sorted(points)
+    best: dict[str, object] | None = None
+    best_score = float("-inf")
+    for first in range(len(points) - 1):
+        start, start_price = points[first]
+        for second in range(first + 1, len(points)):
+            end, end_price = points[second]
+            days = (end - start).days
+            if days <= 0:
+                continue
+            slope = (end_price - start_price) / days
+            if ascending and slope <= 0:
+                continue
+            if not ascending and slope >= 0:
+                continue
+
+            def line_value(date: pd.Timestamp) -> float:
+                return start_price + slope * (date - start).days
+
+            later = [item for item in points if item[0] >= start]
+            if ascending:
+                violations = [
+                    price
+                    for date, price in later
+                    if price < line_value(date) - atr_value * 0.8
+                ]
+            else:
+                violations = [
+                    price
+                    for date, price in later
+                    if price > line_value(date) + atr_value * 0.8
+                ]
+            if violations:
+                continue
+            touches = sum(
+                1
+                for date, price in later
+                if abs(price - line_value(date)) <= atr_value * 0.7
+            )
+            if touches < 2:
+                continue
+            score = (
+                touches * 3
+                + days / 180
+                + (1.5 if second >= len(points) - 2 else 0)
+                - len(violations) * 3
+            )
+            if score > best_score:
+                best_score = score
+                best = {
+                    "start": start,
+                    "start_price": start_price,
+                    "slope": slope,
+                    "touches": touches,
+                }
+    return best
+
+
+def _trendline_value(info: dict[str, object], date: pd.Timestamp) -> float:
+    return float(info["start_price"]) + float(info["slope"]) * (
+        date - pd.Timestamp(info["start"])
+    ).days
 
 
 def render_chart_analysis(bundle: ds.StockBundle) -> None:
@@ -1481,7 +1648,12 @@ def render_chart_analysis(bundle: ds.StockBundle) -> None:
         metric_color_style(f"ma_align_{profile.code}", align_color)
         + metric_color_style(f"ma_cross_{profile.code}", cross_color)
         + metric_color_style(f"rsi_value_{profile.code}", rsi_color)
-        + metric_color_style(f"band_value_{profile.code}", band_color),
+        + metric_color_style(f"band_value_{profile.code}", band_color)
+        + (
+            f"<style>.st-key-rsi_value_{profile.code} [data-testid='stMetricValue'], "
+            f".st-key-band_value_{profile.code} [data-testid='stMetricValue'] "
+            "{ font-size: 1.3rem; line-height: 1.25; }</style>"
+        ),
         unsafe_allow_html=True,
     )
     cards = st.columns(5)
@@ -1501,14 +1673,16 @@ def render_chart_analysis(bundle: ds.StockBundle) -> None:
         with st.container(key=f"rsi_value_{profile.code}"):
             st.metric(
                 "RSI (14)",
-                f"{rsi_last:.1f}" if pd.notna(rsi_last) else "-",
+                f"{rsi_last:.1f} · {rsi_label}" if pd.notna(rsi_last) else "-",
                 border=True,
             )
     with cards[4]:
         with st.container(key=f"band_value_{profile.code}"):
             st.metric(
                 "볼린저 위치",
-                f"{pct_b_last * 100:.0f}%" if pd.notna(pct_b_last) else "-",
+                f"{pct_b_last * 100:.0f}% · {band_label}"
+                if pd.notna(pct_b_last)
+                else "-",
                 border=True,
             )
 
@@ -1581,6 +1755,289 @@ def render_chart_analysis(bundle: ds.StockBundle) -> None:
         legend=dict(orientation="h", y=-0.18),
     )
     st.plotly_chart(figure, width="stretch", key=f"ma_chart_{profile.code}")
+
+    st.subheader("추세선 · 지지·저항 구간")
+    show_levels = st.checkbox(
+        "자동 추세선·지지/저항 표시",
+        value=True,
+        key=f"show_levels_{profile.code}",
+        help="주요 고점·저점(꼬리 기준)을 연결해 지지·저항 구간과 추세선을 자동으로 계산합니다.",
+    )
+    if show_levels:
+        pivot_order = {"6개월": 4, "1년": 5, "2년": 7, "5년": 10}[choice]
+        subset_prices = prices.loc[subset.index]
+        atr_value = _atr(subset_prices)
+        pivot_highs, pivot_lows = _pivot_points(subset_prices, pivot_order)
+
+        raw_zones = _cluster_zones(pivot_highs, atr_value) + _cluster_zones(
+            pivot_lows, atr_value
+        )
+        zones: list[dict[str, object]] = []
+        for zone in raw_zones:
+            for existing in zones:
+                if not (
+                    float(zone["high"]) < float(existing["low"])
+                    or float(zone["low"]) > float(existing["high"])
+                ):
+                    existing["low"] = min(
+                        float(existing["low"]), float(zone["low"])
+                    )
+                    existing["high"] = max(
+                        float(existing["high"]), float(zone["high"])
+                    )
+                    existing["mid"] = (
+                        float(existing["low"]) + float(existing["high"])
+                    ) / 2
+                    existing["touches"] = int(existing["touches"]) + int(
+                        zone["touches"]
+                    )
+                    break
+            else:
+                zones.append(dict(zone))
+
+        supports = sorted(
+            [zone for zone in zones if float(zone["high"]) < last_close],
+            key=lambda zone: last_close - float(zone["high"]),
+        )[:2]
+        resistances = sorted(
+            [zone for zone in zones if float(zone["low"]) > last_close],
+            key=lambda zone: float(zone["low"]) - last_close,
+        )[:2]
+        inside_zones = [
+            zone
+            for zone in zones
+            if float(zone["low"]) <= last_close <= float(zone["high"])
+        ]
+
+        uptrend = _best_trendline(pivot_lows, atr_value, ascending=True)
+        if uptrend is not None and last_close < _trendline_value(
+            uptrend, subset.index[-1]
+        ) - atr_value * 0.5:
+            uptrend = None
+        downtrend = _best_trendline(pivot_highs, atr_value, ascending=False)
+        if downtrend is not None and last_close > _trendline_value(
+            downtrend, subset.index[-1]
+        ) + atr_value * 0.5:
+            downtrend = None
+
+        level_figure = go.Figure()
+        has_ohlc = all(
+            column in subset_prices.columns for column in ("Open", "High", "Low")
+        )
+        if has_ohlc:
+            level_figure.add_trace(
+                go.Candlestick(
+                    x=subset_prices.index,
+                    open=subset_prices["Open"],
+                    high=subset_prices["High"],
+                    low=subset_prices["Low"],
+                    close=subset_prices["Close"],
+                    name="캔들",
+                    increasing_line_color="#E74C3C",
+                    decreasing_line_color="#2E86DE",
+                    increasing_fillcolor="#E74C3C",
+                    decreasing_fillcolor="#2E86DE",
+                )
+            )
+        else:
+            level_figure.add_trace(
+                go.Scatter(
+                    x=subset.index,
+                    y=subset.values,
+                    mode="lines",
+                    name="종가",
+                    line=dict(color="#2E86DE", width=2),
+                )
+            )
+
+        for index, zone in enumerate(supports, start=1):
+            level_figure.add_hrect(
+                y0=float(zone["low"]),
+                y1=float(zone["high"]),
+                fillcolor="rgba(39, 174, 96, 0.20)",
+                line_width=0,
+                layer="below",
+            )
+            level_figure.add_annotation(
+                x=subset.index[-1],
+                y=float(zone["mid"]),
+                text=f"지지 {index}",
+                showarrow=False,
+                xanchor="right",
+                font=dict(size=10, color="#15803D"),
+            )
+        for index, zone in enumerate(resistances, start=1):
+            level_figure.add_hrect(
+                y0=float(zone["low"]),
+                y1=float(zone["high"]),
+                fillcolor="rgba(220, 38, 38, 0.16)",
+                line_width=0,
+                layer="below",
+            )
+            level_figure.add_annotation(
+                x=subset.index[-1],
+                y=float(zone["mid"]),
+                text=f"저항 {index}",
+                showarrow=False,
+                xanchor="right",
+                font=dict(size=10, color="#B91C1C"),
+            )
+        for zone in inside_zones:
+            level_figure.add_hrect(
+                y0=float(zone["low"]),
+                y1=float(zone["high"]),
+                fillcolor="rgba(245, 158, 11, 0.18)",
+                line_width=0,
+                layer="below",
+            )
+            level_figure.add_annotation(
+                x=subset.index[-1],
+                y=float(zone["mid"]),
+                text="현재 가격대",
+                showarrow=False,
+                xanchor="right",
+                font=dict(size=10, color="#B45309"),
+            )
+
+        def add_trendline(info: dict[str, object], ascending: bool) -> None:
+            end = subset.index[-1]
+            start = pd.Timestamp(info["start"])
+            y_start = _trendline_value(info, start)
+            y_end = _trendline_value(info, end)
+            offset = atr_value * 0.45
+            color = "#16A34A" if ascending else "#DC2626"
+            fill = (
+                "rgba(22, 163, 74, 0.14)"
+                if ascending
+                else "rgba(220, 38, 38, 0.12)"
+            )
+            level_figure.add_trace(
+                go.Scatter(
+                    x=[start, end],
+                    y=[y_start + offset, y_end + offset],
+                    mode="lines",
+                    line=dict(width=0),
+                    hoverinfo="skip",
+                    showlegend=False,
+                )
+            )
+            level_figure.add_trace(
+                go.Scatter(
+                    x=[start, end],
+                    y=[y_start - offset, y_end - offset],
+                    mode="lines",
+                    line=dict(width=0),
+                    fill="tonexty",
+                    fillcolor=fill,
+                    hoverinfo="skip",
+                    showlegend=False,
+                )
+            )
+            level_figure.add_trace(
+                go.Scatter(
+                    x=[start, end],
+                    y=[y_start, y_end],
+                    mode="lines",
+                    name="상승 추세선" if ascending else "하락 추세선",
+                    line=dict(color=color, width=2),
+                )
+            )
+
+        if uptrend is not None:
+            add_trendline(uptrend, ascending=True)
+        if downtrend is not None:
+            add_trendline(downtrend, ascending=False)
+
+        level_figure.update_layout(
+            height=480,
+            margin=dict(l=10, r=10, t=20, b=10),
+            hovermode="x unified",
+            yaxis_title=f"주가({'달러' if _usd() else '원'})",
+            xaxis_rangeslider_visible=False,
+            legend=dict(orientation="h", y=-0.16),
+        )
+        st.plotly_chart(
+            level_figure, width="stretch", key=f"levels_chart_{profile.code}"
+        )
+
+        rows: list[dict[str, str]] = []
+        for index, zone in enumerate(supports, start=1):
+            rows.append(
+                {
+                    "구분": f"지지 {index}",
+                    "가격 구간": (
+                        f"{fmt_price(float(zone['low']))} ~ "
+                        f"{fmt_price(float(zone['high']))}"
+                    ),
+                    "터치": f"{int(zone['touches'])}회",
+                    "현재가 대비": fmt_pct(
+                        float(zone["mid"]) / last_close - 1, signed=True
+                    ),
+                }
+            )
+        for index, zone in enumerate(resistances, start=1):
+            rows.append(
+                {
+                    "구분": f"저항 {index}",
+                    "가격 구간": (
+                        f"{fmt_price(float(zone['low']))} ~ "
+                        f"{fmt_price(float(zone['high']))}"
+                    ),
+                    "터치": f"{int(zone['touches'])}회",
+                    "현재가 대비": fmt_pct(
+                        float(zone["mid"]) / last_close - 1, signed=True
+                    ),
+                }
+            )
+        for label, info in (("상승 추세선", uptrend), ("하락 추세선", downtrend)):
+            if info is None:
+                continue
+            end_value = _trendline_value(info, subset.index[-1])
+            rows.append(
+                {
+                    "구분": label,
+                    "가격 구간": (
+                        f"{pd.Timestamp(info['start']).strftime('%Y-%m-%d')} "
+                        f"{fmt_price(float(info['start_price']))} → 현재 "
+                        f"{fmt_price(end_value)}"
+                    ),
+                    "터치": f"{int(info['touches'])}회",
+                    "현재가 대비": fmt_pct(
+                        end_value / last_close - 1, signed=True
+                    ),
+                }
+            )
+        if rows:
+            st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+        else:
+            st.info(
+                "선택한 기간에서 두 번 이상 터치한 지지·저항 구간을 찾지 못했습니다. "
+                "조회 기간을 늘려 보세요."
+            )
+
+        if inside_zones:
+            st.caption(
+                "현재 가격이 지지·저항 구간 안에 있습니다. 돌파 방향과 거래량을 함께 확인하세요."
+            )
+        st.caption(
+            f"주요 변곡점 {len(pivot_highs)}개 고점 · {len(pivot_lows)}개 저점 기준 · "
+            f"ATR {fmt_price(atr_value)}"
+        )
+
+    with st.expander("지지·저항 구간과 추세선 그리는 법"):
+        st.markdown(
+            """
+**지지선**은 가격이 하락하다 반등한 주요 저점 2곳 이상을, **저항선**은 상승하다 막힌 주요 고점 2곳 이상을 연결합니다.
+
+- 한 가격에 딱 맞추기보다 **캔들 꼬리와 몸통이 밀집된 범위를 하나의 띠(존)** 로 보는 것이 핵심입니다.
+- **상승 추세선**은 높아지는 저점 2개 이상을, **하락 추세선**은 낮아지는 고점 2개 이상을 잇습니다.
+- 상위 타임프레임(일봉·주봉)에서 큰 구간을 먼저 확인하면 단기 노이즈를 줄일 수 있습니다.
+- **역할 전환**: 지지선이 무너지면 저항선으로, 저항선을 강하게 돌파하면 지지선으로 바뀌는 경우가 많습니다.
+- 선을 살짝 넘었다 되돌아오는 **속임수 돌파**에 주의하고, 거래량·이동평균선·RSI 등과 함께 확인하세요.
+
+이 페이지의 구간과 추세선은 주요 변곡점을 자동으로 탐지한 **참고용**입니다. 실제 매매에서는 캔들 모양과 거래량을 함께 보세요.
+"""
+        )
 
     left, right = st.columns(2)
     with left:
