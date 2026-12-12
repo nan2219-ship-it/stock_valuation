@@ -1424,6 +1424,81 @@ def render_valuation_history(bundle: ds.StockBundle, years: int = 5) -> None:
             )
 
 
+_BAND_COLORS = ("#27AE60", "#E74C3C", "#F39C12", "#8E44AD")
+
+
+def render_valuation_bands(bundle: ds.StockBundle, years: int = 5) -> None:
+    st.subheader("PER · PBR 밴드")
+    st.caption(
+        "한국 종목은 네이버(에프앤가이드) 밴드차트를 그대로 사용하고, 미국 종목은 "
+        "과거 배수의 10·30·70·90% 구간에 컨센서스 EPS·BPS를 적용해 계산합니다. "
+        "점선 이후는 컨센서스 기반 예상 구간입니다."
+    )
+    columns = st.columns(2)
+    for column, metric in zip(columns, ("PER", "PBR")):
+        with column:
+            frame = ds.build_valuation_bands(bundle, metric, years)
+            if frame is None or frame.empty:
+                st.info(f"{metric} 밴드를 계산할 수 없습니다.")
+                continue
+            labels = list(frame.attrs.get("labels") or [])
+            figure = go.Figure()
+            figure.add_trace(
+                go.Scatter(
+                    x=frame.index,
+                    y=frame["price"],
+                    mode="lines",
+                    name="주가",
+                    line=dict(color="#2E86DE", width=2),
+                )
+            )
+            for position, color in enumerate(_BAND_COLORS, start=1):
+                label = (
+                    labels[position - 1]
+                    if position <= len(labels)
+                    else f"밴드 {position}"
+                )
+                figure.add_trace(
+                    go.Scatter(
+                        x=frame.index,
+                        y=frame[f"band{position}"],
+                        mode="lines",
+                        name=label,
+                        line=dict(color=color, width=1.2),
+                    )
+                )
+            last_price_date = frame.attrs.get("last_price_date")
+            if last_price_date is not None and pd.notna(last_price_date):
+                figure.add_vline(
+                    x=last_price_date,
+                    line_width=1,
+                    line_dash="dot",
+                    line_color="#9CA3AF",
+                )
+            figure.update_layout(
+                height=320,
+                margin=dict(l=10, r=10, t=30, b=10),
+                hovermode="x unified",
+                yaxis_title=f"{metric} 밴드(주가)",
+                legend=dict(orientation="h", y=-0.22, font=dict(size=9)),
+            )
+            st.plotly_chart(
+                figure,
+                width="stretch",
+                key=f"{metric.lower()}_band_{bundle.profile.code}",
+            )
+            current = bundle.metrics.get(
+                "per" if metric == "PER" else "pbr", float("nan")
+            )
+            band_labels = list(frame.attrs.get("labels") or [])
+            source = frame.attrs.get("source") or "자체 계산"
+            band_text = " · ".join(band_labels)
+            caption = (
+                f"현재 {fmt_multiple(current)} · " if pd.notna(current) else ""
+            ) + f"{band_text} · 밴드 {source}"
+            st.caption(caption)
+
+
 def _clear_selection() -> None:
     for key in ("selected_code", "selected_name", "selected_market"):
         st.session_state.pop(key, None)
@@ -1987,6 +2062,7 @@ def render_dashboard(bundle: ds.StockBundle) -> None:
 
     st.divider()
     render_valuation_history(bundle)
+    render_valuation_bands(bundle)
 
     st.divider()
     st.subheader("최근 연간 실적")
@@ -2069,9 +2145,15 @@ def render_dashboard(bundle: ds.StockBundle) -> None:
         f"CapEx 3년 평균 {defaults['capex_pct'] * 100:.1f}%"
     )
     consensus_source = defaults.get("consensus_source", "Naver")
+    consensus_years_map = defaults.get("consensus_years", {}) or {}
+    consensus_span = (
+        f"{min(consensus_years_map)}E~{max(consensus_years_map)}E"
+        if len(consensus_years_map) > 1
+        else f"{forecast_year}E"
+    )
     if pd.notna(defaults.get("consensus_revenue", float("nan"))):
         dcf_note = (
-            f"{forecast_year}E {consensus_source} 컨센서스 · " + base_note
+            f"{consensus_span} {consensus_source} 컨센서스 · " + base_note
         )
     else:
         dcf_note = base_note
@@ -2079,7 +2161,7 @@ def render_dashboard(bundle: ds.StockBundle) -> None:
     rim_note = f"Ke {defaults['ke'] * 100:.1f}% · 영구 ROE {defaults['roe_terminal'] * 100:.1f}%"
     if defaults.get("has_consensus_rim", False):
         rim_note = (
-            f"{forecast_year}E {consensus_source} 컨센서스 ROE "
+            f"{consensus_span} {consensus_source} 컨센서스 ROE "
             f"{defaults['rim_roe_start'] * 100:.1f}% · " + rim_note
         )
 
@@ -2462,7 +2544,7 @@ def render_valuation(bundle: ds.StockBundle) -> None:
         dcf_consensus_years = defaults.get("consensus_years", {}) or {}
         dcf_mode_options = ["기본 모드 (자동 추정)", "매뉴얼 모드 (직접 입력)"]
         if dcf_consensus_years:
-            dcf_mode_options.insert(0, "컨센서스 모드 (연도별 반영)")
+            dcf_mode_options.insert(1, "컨센서스 모드 (연도별 반영)")
         mode = st.radio(
             "DCF 입력 모드",
             dcf_mode_options,
@@ -2471,11 +2553,21 @@ def render_valuation(bundle: ds.StockBundle) -> None:
             help="컨센서스 모드는 연도별 컨센서스가 있는 해는 해당 값을 사용하고, "
             "이후 해는 성장률·마진 정상화로 계산합니다. "
             f"기본 모드는 {forecast_year}E 컨센서스와 가정으로 자동 추정하며, "
+            "컨센서스 연도(2026E~2028E)가 있으면 아래 체크박스로 자동 반영할 수 있습니다. "
             f"매뉴얼 모드는 {forecast_year + 1}E 이후 매출액·영업이익·감가상각비·"
             "설비투자·순운전자본을 직접 입력합니다.",
         )
         manual_mode = mode.startswith("매뉴얼")
         consensus_mode = mode.startswith("컨센서스")
+        apply_consensus = consensus_mode
+        if mode.startswith("기본") and len(dcf_consensus_years) > 1:
+            apply_consensus = st.checkbox(
+                "컨센서스 연도 자동 반영",
+                value=True,
+                key=f"dcf_apply_consensus_{code}",
+                help="컨센서스가 있는 연도(예: 2026E~2028E)의 매출·영업이익을 "
+                "예측 초기연도에 반영하고, 이후 해는 성장률·마진 정상화로 계산합니다.",
+            )
 
         left, right = st.columns(2)
         with left:
@@ -2641,7 +2733,7 @@ def render_valuation(bundle: ds.StockBundle) -> None:
                 st.caption(
                     "Yahoo 매출·EPS 추정치를 사용하며, 영업이익은 최근 영업이익률로 추정했습니다."
                 )
-        if consensus_mode and len(dcf_consensus_years) > 1:
+        if apply_consensus and len(dcf_consensus_years) > 1:
             st.caption(
                 "다년도 컨센서스 반영: "
                 + ", ".join(
@@ -2679,7 +2771,7 @@ def render_valuation(bundle: ds.StockBundle) -> None:
                     for year, data in dcf_consensus_years.items()
                     if pd.notna(data.get("revenue"))
                 }
-                if consensus_mode
+                if apply_consensus
                 else None
             ),
             consensus_ebits=(
@@ -2688,7 +2780,7 @@ def render_valuation(bundle: ds.StockBundle) -> None:
                     for year, data in dcf_consensus_years.items()
                     if pd.notna(data.get("ebit"))
                 }
-                if consensus_mode
+                if apply_consensus
                 else None
             ),
         )
@@ -2978,7 +3070,7 @@ def render_valuation(bundle: ds.StockBundle) -> None:
         rim_consensus_years = defaults.get("consensus_years", {}) or {}
         rim_mode_options = ["기본 모드 (자동 추정)", "매뉴얼 모드 (ROE 직접 입력)"]
         if rim_consensus_years:
-            rim_mode_options.insert(0, "컨센서스 모드 (연도별 반영)")
+            rim_mode_options.insert(1, "컨센서스 모드 (연도별 반영)")
         rim_mode = st.radio(
             "RIM 입력 모드",
             rim_mode_options,
@@ -2987,10 +3079,20 @@ def render_valuation(bundle: ds.StockBundle) -> None:
             help="컨센서스 모드는 연도별 컨센서스 순이익을 반영하고, "
             "이후 해는 ROE 정상화로 계산합니다. "
             f"기본 모드는 {forecast_year}E 초기 ROE에서 영구 ROE까지 자동 감속하며, "
+            "컨센서스 연도가 있으면 아래 체크박스로 자동 반영할 수 있습니다. "
             f"매뉴얼 모드는 {forecast_year + 1}E 이후 ROE를 직접 입력합니다.",
         )
         rim_manual_mode = rim_mode.startswith("매뉴얼")
         rim_consensus_mode = rim_mode.startswith("컨센서스")
+        rim_apply_consensus = rim_consensus_mode
+        if rim_mode.startswith("기본") and len(rim_consensus_years) > 1:
+            rim_apply_consensus = st.checkbox(
+                "컨센서스 연도 자동 반영",
+                value=True,
+                key=f"rim_apply_consensus_{code}",
+                help="컨센서스가 있는 연도(예: 2026E~2028E)의 순이익으로 ROE를 "
+                "계산하고, 이후 해는 영구 ROE까지 감속합니다.",
+            )
 
         left, right = st.columns(2)
         with left:
@@ -3142,7 +3244,7 @@ def render_valuation(bundle: ds.StockBundle) -> None:
                     f"{'평균자본' if roe_basis == 'average' else '기초자본'}이며, "
                     "기초·기말자본 추정에 따라 값이 다를 수 있습니다."
                 )
-        if rim_consensus_mode and len(rim_consensus_years) > 1 and not negative_book_value:
+        if rim_apply_consensus and len(rim_consensus_years) > 1 and not negative_book_value:
             st.caption(
                 "다년도 컨센서스 반영: "
                 + ", ".join(
@@ -3172,7 +3274,7 @@ def render_valuation(bundle: ds.StockBundle) -> None:
                     for year, data in rim_consensus_years.items()
                     if pd.notna(data.get("net_income"))
                 }
-                if rim_consensus_mode
+                if rim_apply_consensus
                 else None
             ),
             consensus_payout_ratios=(
@@ -3181,7 +3283,7 @@ def render_valuation(bundle: ds.StockBundle) -> None:
                     for year, data in rim_consensus_years.items()
                     if pd.notna(data.get("payout"))
                 }
-                if rim_consensus_mode
+                if rim_apply_consensus
                 else None
             ),
         )
@@ -6586,6 +6688,43 @@ def render_company_overview(bundle: ds.StockBundle) -> None:
         st.caption(
             "투자의견은 1(적극 매도)~5(적극 매수) 척도입니다. "
             f"통화: {currency}"
+        )
+
+    defaults = compute_defaults(bundle)
+    consensus_years = defaults.get("consensus_years", {}) or {}
+    if consensus_years:
+        st.divider()
+        st.subheader("연도별 컨센서스")
+        rows = []
+        for year in sorted(consensus_years):
+            data = consensus_years[year]
+            eps = data.get("eps", float("nan"))
+            bps = data.get("bps", float("nan"))
+            rows.append(
+                {
+                    "연도": f"{year}E",
+                    "매출": fmt_eok(data.get("revenue", float("nan"))),
+                    "영업이익": fmt_eok(data.get("ebit", float("nan"))),
+                    "순이익": fmt_eok(data.get("net_income", float("nan"))),
+                    "EPS": fmt_price(eps),
+                    "BPS": fmt_price(bps),
+                    "PER": fmt_multiple(
+                        profile.price / eps
+                        if pd.notna(eps) and eps > 0
+                        else float("nan")
+                    ),
+                    "PBR": fmt_multiple(
+                        profile.price / bps
+                        if pd.notna(bps) and bps > 0
+                        else float("nan")
+                    ),
+                    "출처": data.get("source", ""),
+                }
+            )
+        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+        st.caption(
+            "DCF·RIM 기본/컨센서스 모드에 반영되는 연도별 추정치입니다. "
+            "PER·PBR은 현재가 기준입니다."
         )
 
     if region == "US" and reuters_code:

@@ -12,6 +12,7 @@ All monetary values returned by this module are in KRW unless noted otherwise.
 from __future__ import annotations
 
 from datetime import date, timedelta
+from functools import lru_cache
 import io
 from pathlib import Path
 import re
@@ -1459,6 +1460,69 @@ def fetch_naver_peer_per(peers: list[str]) -> float:
     return fetch_naver_peer_metrics(peers)[0]
 
 
+@lru_cache(maxsize=64)
+def _fnguide_band_payload(code: str) -> dict:
+    """Raw FnGuide band chart JSON (PER/PBR bands) for a Korean stock."""
+    try:
+        response = requests.get(
+            "https://navercomp.wisereport.co.kr/v3/common/BandChart3.aspx",
+            params={"cmp_cd": code, "gubun": "4"},
+            headers={
+                **HEADERS,
+                "Referer": "https://navercomp.wisereport.co.kr/",
+            },
+            timeout=TIMEOUT,
+        )
+        response.raise_for_status()
+        return response.json()
+    except Exception:
+        return {}
+
+
+def fetch_fnguide_bands(code: str) -> dict[str, pd.DataFrame]:
+    """PER/PBR band chart frames from FnGuide, including consensus years."""
+    payload = _fnguide_band_payload(str(code))
+    frames: dict[str, pd.DataFrame] = {}
+    for key, metric in (("bandChart1", "PER"), ("bandChart2", "PBR")):
+        chart = payload.get(key) or {}
+        price = chart.get("price") or []
+        if not price:
+            continue
+        index = pd.DatetimeIndex(
+            [pd.to_datetime(item.get("x"), unit="ms") for item in price]
+        )
+        frame = pd.DataFrame(index=index)
+        frame["price"] = pd.to_numeric(
+            pd.Series([item.get("y") for item in price], index=index),
+            errors="coerce",
+        )
+        names = chart.get("name") or {}
+        labels: list[str] = []
+        for position, value_key in enumerate(
+            ("val4", "val3", "val2", "val1"), start=1
+        ):
+            points = chart.get(value_key) or []
+            values = pd.to_numeric(
+                pd.Series(
+                    [item.get("y") for item in points], index=index[: len(points)]
+                ),
+                errors="coerce",
+            )
+            frame[f"band{position}"] = values.reindex(index)
+            labels.append(
+                str(names.get(value_key.upper(), "")).strip() or value_key
+            )
+        frame.attrs["labels"] = labels
+        frame.attrs["source"] = "FnGuide"
+        frame.attrs["last_price_date"] = (
+            frame["price"].dropna().index.max()
+            if frame["price"].notna().any()
+            else None
+        )
+        frames[metric] = frame.sort_index()
+    return frames
+
+
 def fetch_fnguide_consensus(code: str) -> list[dict]:
     """Annual consensus (E rows) from FnGuide's report embedded in Naver.
 
@@ -2183,3 +2247,96 @@ def build_valuation_history(bundle: StockBundle, years: int = 5) -> pd.DataFrame
     history = history.dropna(how="all")
     history.attrs["fallback"] = fallback_used
     return history
+
+
+def build_valuation_bands(
+    bundle: StockBundle, metric: str = "PER", years: int = 5
+) -> pd.DataFrame:
+    """PER/PBR band chart data, extended with consensus EPS/BPS.
+
+    The four band multiples come from the 10/30/70/90th percentiles of the
+    historical multiple. Past prices use reported per-share values; the
+    projection after the last price date interpolates toward consensus EPS/BPS
+    so the bands behave like Naver's band chart.
+    """
+    metric = str(metric).upper()
+    if metric not in ("PER", "PBR"):
+        return pd.DataFrame()
+    # Korean stocks: use FnGuide's band chart, the same data Naver displays.
+    if str(bundle.profile.code).isdigit():
+        try:
+            fnguide = fetch_fnguide_bands(str(bundle.profile.code)).get(metric)
+        except Exception:
+            fnguide = None
+        if fnguide is not None and not fnguide.empty:
+            return fnguide
+    history = build_valuation_history(bundle, years=years)
+    prices = bundle.prices
+    if (
+        history.empty
+        or metric not in history.columns
+        or prices is None
+        or prices.empty
+        or "Close" not in prices.columns
+    ):
+        return pd.DataFrame()
+    close = pd.to_numeric(prices["Close"], errors="coerce").dropna()
+    if close.empty:
+        return pd.DataFrame()
+    close.index = pd.to_datetime(close.index)
+    close = close.sort_index()
+
+    multiple = pd.to_numeric(history[metric], errors="coerce")
+    multiple = multiple.replace([float("inf"), float("-inf")], pd.NA).dropna()
+    multiple = multiple[multiple > 0].reindex(close.index).dropna()
+    if len(multiple) < 30:
+        return pd.DataFrame()
+    quantiles = multiple.quantile([0.1, 0.3, 0.7, 0.9])
+    per_share = (close.reindex(multiple.index) / multiple).dropna()
+    if per_share.empty:
+        return pd.DataFrame()
+
+    key = "eps" if metric == "PER" else "bps"
+    estimates: dict[int, float] = {}
+    for item in getattr(bundle, "consensus_estimates", []) or []:
+        try:
+            year = int(item.get("year"))
+        except (TypeError, ValueError):
+            continue
+        value = item.get(key)
+        if value is None or pd.isna(value) or float(value) <= 0:
+            continue
+        estimates[year] = float(value)
+
+    if estimates:
+        last_date = per_share.index.max()
+        anchors: dict[pd.Timestamp, float] = {last_date: float(per_share.iloc[-1])}
+        for year in sorted(estimates):
+            stamp = pd.Timestamp(year=year, month=12, day=31)
+            if stamp > last_date:
+                anchors[stamp] = estimates[year]
+        if len(anchors) > 1:
+            anchor_series = pd.Series(anchors).sort_index()
+            start = (last_date + pd.offsets.MonthBegin(1)).normalize()
+            end = max(anchors)
+            if start <= end:
+                future_index = pd.date_range(start, end, freq="MS")
+                combined = anchor_series.reindex(
+                    anchor_series.index.union(future_index)
+                ).interpolate(method="time")
+                projected = combined.reindex(future_index).ffill()
+                per_share = pd.concat([per_share, projected])
+                per_share = per_share[
+                    ~per_share.index.duplicated(keep="first")
+                ].sort_index()
+
+    frame = pd.DataFrame(index=per_share.index)
+    frame["price"] = close.reindex(per_share.index)
+    labels: list[str] = []
+    for position, (quantile, value) in enumerate(quantiles.items(), start=1):
+        frame[f"band{position}"] = per_share * float(value)
+        labels.append(f"{int(round(float(quantile) * 100))}% · {float(value):.1f}배")
+    frame.attrs["labels"] = labels
+    frame.attrs["last_price_date"] = close.index.max()
+    frame.attrs["multiples"] = [float(value) for value in quantiles.values]
+    return frame.sort_index()
