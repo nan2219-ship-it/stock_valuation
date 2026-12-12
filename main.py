@@ -4634,13 +4634,15 @@ World Bank (버핏 지수용 GDP)
 **PER/PBR 추이**
 - 일별 주가 ÷ 보고된 EPS(TTM)·BPS로 계산합니다.
 - 연간 실적은 회계연도 종료 후 **90일**, 분기 실적은 **45일** 뒤에 반영합니다(국내 공시 시차 가정).
-- 최근 구간은 Yahoo의 TTM EPS를 사용합니다.
+- 최근 구간은 Yahoo TTM EPS를 사용하고, Yahoo에 EPS가 없으면 네이버 월드스탁 분기 EPS(미국)나 최근 4개 분기 순이익(국내)으로 계산합니다.
 
 **미국 주식**
 - 사이드바에서 시장을 **미국**으로 선택하고 티커·회사명으로 검색합니다.
 - 종목 목록은 **Wikipedia S&P500**과 **네이버 금융(미국)** 의 NASDAQ·NYSE 목록을 합칩니다.
 - 시세·재무제표·PER/EPS는 Yahoo Finance에서 가져오며, `quoteSummary`가 차단되면
   네이버 `basic`의 시가총액·주식수·EPS·BPS·PER/PBR로 보완합니다.
+- Yahoo 재무 시계열에 EPS·주식수가 없으면 네이버 월드스탁의 연간·분기 EPS, BPS,
+  발행주식수로 보완하고, 최근 4개 분기 합으로 TTM EPS를 계산합니다.
 - 컨센서스는 Yahoo의 **매출·EPS 추정치**를 사용하며, 영업이익은 최근 영업이익률로 추정합니다.
 - 화면 금액은 **USD·백만 달러** 기준이며, DCF/RIM/EV에 컨센서스와 매뉴얼 입력을 함께 사용할 수 있습니다.
 """
@@ -4696,9 +4698,23 @@ World Bank (버핏 지수용 GDP)
                 )
                 price_tz = (
                     str(bundle.prices.index.tz)
-                    if bundle.prices is not None and not bundle.prices.empty
-                    else "-"
+                    if bundle.prices is not None
+                    and not bundle.prices.empty
+                    and bundle.prices.index.tz is not None
+                    else (
+                        "없음 (일 단위 종가)"
+                        if bundle.prices is not None and not bundle.prices.empty
+                        else "-"
+                    )
                 )
+                profile_shares = bundle.profile.shares
+
+                def shares_label(rows: int) -> str:
+                    if rows:
+                        return f"{rows}행"
+                    if pd.notna(profile_shares) and profile_shares > 0:
+                        return "대체 (현재 주식수)"
+                    return "0행"
                 diagnostic = pd.DataFrame(
                     [
                         {
@@ -4751,7 +4767,7 @@ World Bank (버핏 지수용 GDP)
                         },
                         {
                             "소스": "연간 주식수 유효",
-                            "상태": f"{annual_share_rows}행",
+                            "상태": shares_label(annual_share_rows),
                         },
                         {
                             "소스": "연간 순이익 유효",
@@ -4763,7 +4779,7 @@ World Bank (버핏 지수용 GDP)
                         },
                         {
                             "소스": "분기 주식수 유효",
-                            "상태": f"{quarterly_share_rows}행",
+                            "상태": shares_label(quarterly_share_rows),
                         },
                         {
                             "소스": "Trailing EPS",
@@ -4784,6 +4800,11 @@ World Bank (버핏 지수용 GDP)
                     ]
                 )
                 st.dataframe(diagnostic, hide_index=True, width="stretch")
+                st.caption(
+                    "EPS·주식수는 Yahoo 응답에서 빠지면 네이버 월드스탁(미국)과 "
+                    "최근 4개 분기 순이익·현재 주식수(국내)로 보완합니다. "
+                    "주가는 일 단위 종가여서 시간대가 없습니다."
+                )
 
             if st.button("캐시 초기화 후 다시 조회", key="clear_bundle_cache"):
                 st.cache_data.clear()

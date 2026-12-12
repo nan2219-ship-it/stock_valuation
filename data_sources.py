@@ -811,26 +811,139 @@ def _latest_finance_key(
     return max(keys) if keys else None
 
 
-def fetch_naver_us_financials(
-    reuters_code: str, period: str = "annual"
-) -> dict[str, float]:
-    """Latest Naver worldstock financial snapshot, used only to fill Yahoo gaps."""
-    if not reuters_code:
-        return {}
-    try:
-        income, income_titles, unit = _naver_finance_table(
-            reuters_code, "income", period
-        )
-        balance, balance_titles, _ = _naver_finance_table(
-            reuters_code, "balance", period
-        )
-        cash, cash_titles, _ = _naver_finance_table(reuters_code, "cash", period)
-        ratios, ratio_titles, _ = _naver_finance_table(reuters_code, "ratios", period)
-    except Exception:
-        return {}
+_NAVER_FINANCE_TABLES = (
+    ("income", "annual"),
+    ("balance", "annual"),
+    ("cash", "annual"),
+    ("ratios", "annual"),
+    ("income", "quarter"),
+    ("balance", "quarter"),
+    ("ratios", "quarter"),
+)
 
-    if not unit.upper().startswith("USD"):
-        return {}
+
+def _naver_us_tables(reuters_code: str) -> tuple[dict, str]:
+    """Fetch each Naver worldstock statement once and share it downstream."""
+    tables: dict[tuple[str, str], tuple[dict, list]] = {}
+    unit = ""
+    for statement, period in _NAVER_FINANCE_TABLES:
+        try:
+            table, titles, table_unit = _naver_finance_table(
+                reuters_code, statement, period
+            )
+        except Exception:
+            table, titles, table_unit = {}, [], ""
+        tables[(statement, period)] = (table, titles)
+        if not unit and statement in ("income", "ratios") and table_unit:
+            unit = table_unit
+    return tables, unit
+
+
+def _naver_period_stamp(label: object) -> pd.Timestamp | None:
+    text = str(label or "").strip()
+    if not text or text == "last12month":
+        return None
+    try:
+        return pd.Timestamp(text)
+    except (TypeError, ValueError):
+        return None
+
+
+def _naver_column_series(
+    table: dict[str, dict[str, float]], title: str, scale: float = 1.0
+) -> pd.Series:
+    values: dict[pd.Timestamp, float] = {}
+    for key, raw in (table.get(title) or {}).items():
+        stamp = _naver_period_stamp(key)
+        if stamp is None or pd.isna(raw):
+            continue
+        values[stamp] = float(raw) * scale
+    return pd.Series(values).sort_index()
+
+
+def _naver_history(tables: dict) -> dict:
+    """EPS/BPS/share history built from the shared Naver tables."""
+
+    def build(
+        statement: str,
+        period: str,
+        specs: dict[str, tuple[str, float]],
+    ) -> pd.DataFrame:
+        table, titles = tables.get((statement, period), ({}, []))
+        frame = pd.DataFrame(
+            {
+                column: _naver_column_series(table, title, scale)
+                for column, (title, scale) in specs.items()
+            }
+        )
+        if frame.empty:
+            return frame
+        actual = {
+            stamp
+            for stamp in (
+                _naver_period_stamp(item.get("key"))
+                for item in titles
+                if str(item.get("isConsensus", "N")).upper() != "Y"
+            )
+            if stamp is not None
+        }
+        if actual:
+            frame = frame.loc[frame.index.intersection(sorted(actual))]
+        return frame.dropna(how="all")
+
+    annual = build(
+        "ratios",
+        "annual",
+        {
+            "BasicEPS": ("EPS", 1.0),
+            "BPS": ("BPS", 1.0),
+        },
+    )
+    shares_a = build(
+        "balance", "annual", {"BasicAverageShares": ("보통주발행(백만 주)", 1e6)}
+    )
+    if not shares_a.empty:
+        annual = annual.join(shares_a, how="outer") if not annual.empty else shares_a
+    quarterly = build(
+        "ratios",
+        "quarter",
+        {
+            "BasicEPS": ("EPS", 1.0),
+            "BPS": ("BPS", 1.0),
+        },
+    )
+    shares_q = build(
+        "balance", "quarter", {"BasicAverageShares": ("보통주발행(백만 주)", 1e6)}
+    )
+    income_q = build(
+        "income", "quarter", {"TotalRevenue": ("매출", 1e6), "NetIncome": ("순이익", 1e6)}
+    )
+    quarterly = pd.concat([quarterly, shares_q, income_q], axis=1).sort_index()
+    quarterly = quarterly.loc[:, ~quarterly.columns.duplicated()]
+
+    trailing = pd.Series(dtype=float)
+    eps = (
+        pd.to_numeric(quarterly["BasicEPS"], errors="coerce").dropna().sort_index()
+        if "BasicEPS" in quarterly.columns
+        else pd.Series(dtype=float)
+    )
+    if len(eps) >= 4:
+        trailing = eps.rolling(4).sum().dropna()
+        trailing.name = "EPS"
+    if trailing.empty:
+        ratios_a, _ = tables.get(("ratios", "annual"), ({}, []))
+        ttm = (ratios_a.get("EPS") or {}).get("last12month")
+        if pd.notna(ttm):
+            latest = annual.index.max() if not annual.empty else pd.Timestamp.today()
+            trailing = pd.Series({latest: float(ttm)}, name="EPS")
+    return {"annual": annual, "quarterly": quarterly, "trailing_eps": trailing}
+
+
+def _naver_snapshot(tables: dict, period: str = "annual") -> dict[str, float]:
+    income, income_titles = tables.get(("income", period), ({}, []))
+    balance, balance_titles = tables.get(("balance", period), ({}, []))
+    cash, cash_titles = tables.get(("cash", period), ({}, []))
+    ratios, ratio_titles = tables.get(("ratios", period), ({}, []))
 
     annual_key = _latest_finance_key(income_titles)
     balance_key = _latest_finance_key(balance_titles) or annual_key
@@ -874,17 +987,31 @@ def fetch_naver_us_financials(
         "OperatingMargin": value(ratios, "영업이익마진율", ratio_key) / 100,
         "DividendYield": value(ratios, "배당수익률", ratio_key) / 100,
     }
-    depreciation = value(
-        cash, "감가상각비/감모상각비", cash_key, 1e6
-    )
+    depreciation = value(cash, "감가상각비/감모상각비", cash_key, 1e6)
     if pd.isna(depreciation):
         depreciation = value(income, "감가상각비", annual_key, 1e6)
     snapshot["ReconciledDepreciation"] = depreciation
-    return {
-        key: value
-        for key, value in snapshot.items()
-        if pd.notna(value)
-    }
+    return {key: value for key, value in snapshot.items() if pd.notna(value)}
+
+
+def fetch_naver_us_data(
+    reuters_code: str, period: str = "annual"
+) -> tuple[dict[str, float], dict]:
+    """Naver snapshot plus EPS/share history for a US stock."""
+    empty = {"annual": pd.DataFrame(), "quarterly": pd.DataFrame(), "trailing_eps": pd.Series(dtype=float)}
+    if not reuters_code:
+        return {}, empty
+    tables, unit = _naver_us_tables(reuters_code)
+    if not unit.upper().startswith("USD"):
+        return {}, empty
+    return _naver_snapshot(tables, period), _naver_history(tables)
+
+
+def fetch_naver_us_financials(
+    reuters_code: str, period: str = "annual"
+) -> dict[str, float]:
+    """Latest Naver worldstock financial snapshot, used only to fill Yahoo gaps."""
+    return fetch_naver_us_data(reuters_code, period)[0]
 
 
 def fetch_naver_us_overview(reuters_code: str) -> dict:
@@ -1445,6 +1572,87 @@ def _latest_value(df: pd.DataFrame | None, column: str) -> float:
     return float(series.iloc[-1]) if not series.empty else float("nan")
 
 
+def _naver_finance_frame(
+    frame: pd.DataFrame | None,
+    consensus: set[str],
+    items: tuple[str, ...],
+) -> pd.DataFrame:
+    """Convert Naver mobile statement rows (억원) into a period-indexed frame."""
+    if frame is None or frame.empty:
+        return pd.DataFrame()
+    rows: dict[pd.Timestamp, dict[str, float]] = {}
+    for column in frame.columns:
+        if column in consensus:
+            continue
+        stamp = _period_end(column)
+        if stamp is None:
+            continue
+        values: dict[str, float] = {}
+        for item in items:
+            if item not in frame.index:
+                continue
+            value = frame.loc[item, column]
+            if pd.notna(value):
+                values[item] = float(value)
+        if values:
+            rows[stamp] = values
+    out = pd.DataFrame.from_dict(rows, orient="index").sort_index()
+    return out.rename(columns={"EPS": "BasicEPS"})
+
+
+def _merge_period_frame(
+    base: pd.DataFrame | None,
+    extra: pd.DataFrame | None,
+    tolerance_days: int = 20,
+) -> pd.DataFrame:
+    """Merge an alternate history, snapping near-identical period ends.
+
+    Yahoo and Naver label the same fiscal period a few days apart (for example
+    2025-09-30 vs 2025-09-27), so exact index matching would duplicate rows.
+    Base values win; the alternate frame only fills gaps and new periods.
+    """
+    if extra is None or extra.empty:
+        return base if base is not None else pd.DataFrame()
+    extra = extra.copy()
+    extra.index = pd.to_datetime(extra.index)
+    if base is None or base.empty:
+        return extra.sort_index()
+    result = base.copy()
+    result.index = pd.to_datetime(result.index)
+    mapped: list[pd.Timestamp] = []
+    for stamp in extra.index:
+        deltas = pd.Series((result.index - stamp).days, index=result.index).abs()
+        if not deltas.empty and int(deltas.min()) <= tolerance_days:
+            mapped.append(pd.Timestamp(deltas.idxmin()))
+        else:
+            mapped.append(pd.Timestamp(stamp))
+    extra.index = pd.DatetimeIndex(mapped)
+    extra = extra[~extra.index.duplicated(keep="last")]
+    merged = result.combine_first(extra)
+    return merged.sort_index()
+
+
+def _ttm_eps_from_net_income(
+    quarterly: pd.DataFrame | None, shares: float
+) -> pd.Series:
+    """Trailing EPS from the last four quarterly net-income values."""
+    if (
+        quarterly is None
+        or quarterly.empty
+        or "NetIncome" not in quarterly.columns
+        or pd.isna(shares)
+        or not shares
+        or shares <= 0
+    ):
+        return pd.Series(dtype=float)
+    income = pd.to_numeric(quarterly["NetIncome"], errors="coerce").dropna().sort_index()
+    if len(income) < 4:
+        return pd.Series(dtype=float)
+    eps = (income.rolling(4).sum() / float(shares)).dropna()
+    eps.name = "EPS"
+    return eps
+
+
 def build_bundle(
     code: str,
     name: str,
@@ -1479,9 +1687,18 @@ def build_bundle(
         trailing_eps = fetch_yahoo_trailing_eps(symbol)
         quote = fetch_yahoo_quote(symbol)
         naver_quote = fetch_naver_us_metrics(symbol, reuters_code)
-        naver_financials = (
-            fetch_naver_us_financials(reuters_code) if reuters_code else {}
-        )
+        naver_financials: dict[str, float] = {}
+        naver_history: dict = {
+            "annual": pd.DataFrame(),
+            "quarterly": pd.DataFrame(),
+            "trailing_eps": pd.Series(dtype=float),
+        }
+        if reuters_code:
+            naver_financials, naver_history = fetch_naver_us_data(reuters_code)
+        annual = _merge_period_frame(annual, naver_history.get("annual"))
+        quarterly = _merge_period_frame(quarterly, naver_history.get("quarterly"))
+        if trailing_eps is None or trailing_eps.empty:
+            trailing_eps = naver_history.get("trailing_eps", pd.Series(dtype=float))
         if naver_quote:
             # Yahoo quoteSummary is blocked from some cloud IPs; keep its values
             # when present and fill the gaps from Naver.
@@ -1506,6 +1723,12 @@ def build_bundle(
             shares = quote.get("shares")
             if shares is None or pd.isna(shares):
                 shares = _latest_value(annual, "DilutedAverageShares")
+            if shares is None or pd.isna(shares):
+                shares = _latest_value(annual, "BasicAverageShares")
+            if shares is None or pd.isna(shares):
+                shares = naver_financials.get("BasicAverageShares")
+        if trailing_eps is None or trailing_eps.empty:
+            trailing_eps = _ttm_eps_from_net_income(quarterly, shares)
         if not market_cap or pd.isna(market_cap):
             market_cap = quote.get("market_cap")
             if market_cap is None or pd.isna(market_cap):
@@ -1640,13 +1863,25 @@ def build_bundle(
             alternative = symbol[:-3] + (".KQ" if symbol.endswith(".KS") else ".KS")
             trailing_eps = fetch_yahoo_trailing_eps(alternative)
 
+        naver_extra = _naver_finance_frame(naver_annual, consensus, ("EPS", "BPS"))
+        annual = _merge_period_frame(annual, naver_extra)
+
         if not price or pd.isna(price):
             price = metrics.get("close_price", float("nan"))
-        if not shares or pd.isna(shares):
-            if price and not pd.isna(price):
-                shares = market_cap / price
+        if not shares or pd.isna(shares) or shares <= 0:
+            if not market_cap or pd.isna(market_cap):
+                market_cap = metrics.get("market_cap", float("nan"))
+            if (
+                price
+                and not pd.isna(price)
+                and market_cap
+                and not pd.isna(market_cap)
+            ):
+                shares = float(market_cap) / float(price)
             else:
                 shares = float("nan")
+        if trailing_eps is None or trailing_eps.empty:
+            trailing_eps = _ttm_eps_from_net_income(quarterly, shares)
         currency = "KRW"
 
         industry_peers = fetch_naver_industry_peers(code)
