@@ -137,6 +137,39 @@ def fmt_multiple(value: float, digits: int = 1) -> str:
     return f"{value:,.{digits}f}배"
 
 
+def _upside_color(value: float) -> str:
+    """Red for downside, gray for 0-10%, green for 10%+ upside."""
+    if value is None or pd.isna(value):
+        return "#6B7280"
+    if value < 0:
+        return "#DC2626"
+    if value < 0.10:
+        return "#6B7280"
+    if value < 0.20:
+        return "#16A34A"
+    return "#15803D"
+
+
+def _recommendation_color(score: float) -> str:
+    """Color a 1-5 recommendation score from sell (red) to buy (green)."""
+    if score is None or pd.isna(score):
+        return "#6B7280"
+    if score <= 2.5:
+        return "#DC2626"
+    if score <= 3.5:
+        return "#6B7280"
+    if score <= 4.5:
+        return "#16A34A"
+    return "#15803D"
+
+
+def metric_color_style(key: str, color: str) -> str:
+    return (
+        f"<style>.st-key-{key} [data-testid='stMetricValue'] "
+        f"{{ color: {color} !important; }}</style>"
+    )
+
+
 def _heat_color(value: float, baseline: float, span: float) -> str:
     """Blue below the baseline, black at it, red above it."""
     if (
@@ -510,6 +543,7 @@ def render_alternative_metrics(
             label,
             value,
             help=f"{reason} · {ALTERNATIVE_HELP.get(label, '')}",
+            border=True,
         )
         column.caption(reason)
     with st.expander("대체 지표 계산식 보기"):
@@ -1315,6 +1349,430 @@ def render_price_chart(prices: pd.DataFrame, height: int = 360) -> None:
     st.plotly_chart(figure, width="stretch")
 
 
+def _rsi(close: pd.Series, period: int = 14) -> pd.Series:
+    """Wilder's RSI."""
+    delta = close.diff()
+    gain = delta.clip(lower=0.0)
+    loss = -delta.clip(upper=0.0)
+    avg_gain = gain.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
+    avg_loss = loss.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
+    rs = avg_gain / avg_loss.replace(0.0, np.nan)
+    rsi = 100 - 100 / (1 + rs)
+    rsi = rsi.mask((avg_loss == 0) & (avg_gain > 0), 100.0)
+    rsi = rsi.mask((avg_loss == 0) & (avg_gain == 0), 50.0)
+    return rsi
+
+
+def _last_cross(
+    fast: pd.Series, slow: pd.Series
+) -> tuple[pd.Timestamp | None, pd.Timestamp | None]:
+    """Last golden/dead cross between two moving averages."""
+    valid = fast.notna() & slow.notna()
+    up = valid & (fast > slow) & (fast.shift(1) <= slow.shift(1))
+    down = valid & (fast < slow) & (fast.shift(1) >= slow.shift(1))
+    up_dates = up[up].index
+    down_dates = down[down].index
+    return (
+        up_dates.max() if len(up_dates) else None,
+        down_dates.max() if len(down_dates) else None,
+    )
+
+
+def _ma_alignment(mas: dict[int, pd.Series]) -> tuple[str, str]:
+    values = [mas[period].iloc[-1] for period in (5, 20, 60, 120)]
+    if any(pd.isna(value) for value in values):
+        return "데이터 부족", "#6B7280"
+    if values[0] > values[1] > values[2] > values[3]:
+        return "정배열", "#15803D"
+    if values[0] < values[1] < values[2] < values[3]:
+        return "역배열", "#DC2626"
+    return "혼조", "#6B7280"
+
+
+def _rsi_zone(value: float) -> tuple[str, str]:
+    if value is None or pd.isna(value):
+        return "-", "#6B7280"
+    if value >= 70:
+        return "과매수", "#DC2626"
+    if value >= 50:
+        return "상승 우위", "#16A34A"
+    if value >= 30:
+        return "하락 우위", "#B45309"
+    return "과매도", "#1D4ED8"
+
+
+def _band_zone(pct_b: float) -> tuple[str, str]:
+    if pct_b is None or pd.isna(pct_b):
+        return "-", "#6B7280"
+    if pct_b >= 1:
+        return "상단 이탈", "#DC2626"
+    if pct_b >= 0.8:
+        return "상단 근접", "#F59E0B"
+    if pct_b >= 0.5:
+        return "중간~상단", "#16A34A"
+    if pct_b >= 0.2:
+        return "중간~하단", "#6B7280"
+    if pct_b >= 0:
+        return "하단 근접", "#2563EB"
+    return "하단 이탈", "#1D4ED8"
+
+
+def render_chart_analysis(bundle: ds.StockBundle) -> None:
+    profile = bundle.profile
+    _set_currency(profile.currency)
+    st.title("📈 기술적 분석")
+    st.caption(
+        f"{profile.name} ({profile.code}) · {profile.market} · 일봉 종가 기준"
+    )
+
+    prices = bundle.prices
+    if prices is None or prices.empty or "Close" not in prices.columns:
+        st.info("주가 데이터를 불러오지 못해 기술적 분석을 할 수 없습니다.")
+        return
+    close = pd.to_numeric(prices["Close"], errors="coerce").dropna()
+    if close.empty:
+        st.info("유효한 종가 데이터가 없습니다.")
+        return
+    close.index = pd.to_datetime(close.index)
+    close = close.sort_index()
+    if len(close) < 25:
+        st.info("기술적 분석에 필요한 일별 주가가 부족합니다.")
+        return
+
+    mas = {period: close.rolling(period).mean() for period in (5, 20, 60, 120)}
+    rsi = _rsi(close)
+    mid = close.rolling(20).mean()
+    std = close.rolling(20).std(ddof=0)
+    upper = mid + 2 * std
+    lower = mid - 2 * std
+    bandwidth = (upper - lower) / mid
+    denominator = (upper - lower).replace(0.0, np.nan)
+    pct_b = (close - lower) / denominator
+
+    last_close = float(close.iloc[-1])
+    previous_close = float(close.iloc[-2]) if len(close) > 1 else float("nan")
+    day_change = (
+        last_close / previous_close - 1
+        if pd.notna(previous_close) and previous_close > 0
+        else float("nan")
+    )
+    rsi_last = float(rsi.iloc[-1]) if pd.notna(rsi.iloc[-1]) else float("nan")
+    pct_b_last = float(pct_b.iloc[-1]) if pd.notna(pct_b.iloc[-1]) else float("nan")
+    bandwidth_last = (
+        float(bandwidth.iloc[-1]) if pd.notna(bandwidth.iloc[-1]) else float("nan")
+    )
+
+    alignment, align_color = _ma_alignment(mas)
+    last_golden, last_dead = _last_cross(mas[5], mas[20])
+    mid_golden, mid_dead = _last_cross(mas[20], mas[60])
+    if last_golden is None and last_dead is None:
+        cross_label, cross_date, cross_color = "없음", None, "#6B7280"
+    elif last_dead is None or (
+        last_golden is not None and last_golden > last_dead
+    ):
+        cross_label, cross_date, cross_color = "골든크로스", last_golden, "#15803D"
+    else:
+        cross_label, cross_date, cross_color = "데드크로스", last_dead, "#DC2626"
+
+    rsi_label, rsi_color = _rsi_zone(rsi_last)
+    band_label, band_color = _band_zone(pct_b_last)
+
+    st.markdown(
+        metric_color_style(f"ma_align_{profile.code}", align_color)
+        + metric_color_style(f"ma_cross_{profile.code}", cross_color)
+        + metric_color_style(f"rsi_value_{profile.code}", rsi_color)
+        + metric_color_style(f"band_value_{profile.code}", band_color),
+        unsafe_allow_html=True,
+    )
+    cards = st.columns(5)
+    cards[0].metric(
+        "종가",
+        fmt_price(last_close),
+        fmt_pct(day_change, signed=True) if pd.notna(day_change) else None,
+        border=True,
+    )
+    with cards[1]:
+        with st.container(key=f"ma_align_{profile.code}"):
+            st.metric("이동평균 배열", alignment, border=True)
+    with cards[2]:
+        with st.container(key=f"ma_cross_{profile.code}"):
+            st.metric("최근 크로스 (5·20)", cross_label, border=True)
+    with cards[3]:
+        with st.container(key=f"rsi_value_{profile.code}"):
+            st.metric(
+                "RSI (14)",
+                f"{rsi_last:.1f}" if pd.notna(rsi_last) else "-",
+                border=True,
+            )
+    with cards[4]:
+        with st.container(key=f"band_value_{profile.code}"):
+            st.metric(
+                "볼린저 위치",
+                f"{pct_b_last * 100:.0f}%" if pd.notna(pct_b_last) else "-",
+                border=True,
+            )
+
+    cross_note = ""
+    if cross_date is not None:
+        days_ago = (close.index[-1] - pd.Timestamp(cross_date)).days
+        cross_note = f" · {pd.Timestamp(cross_date).strftime('%Y-%m-%d')} ({days_ago}일 전)"
+    mid_note = ""
+    if mid_golden is not None or mid_dead is not None:
+        if mid_dead is None or (
+            mid_golden is not None and mid_golden > mid_dead
+        ):
+            mid_date, mid_label = mid_golden, "골든"
+        else:
+            mid_date, mid_label = mid_dead, "데드"
+        mid_note = (
+            f" · 20·60 교차: {mid_label}크로스 "
+            f"{pd.Timestamp(mid_date).strftime('%Y-%m-%d')}"
+        )
+    st.caption(
+        f"MA5·MA20 기준{cross_note}{mid_note} · RSI {rsi_label} · "
+        f"볼린저 {band_label}"
+    )
+
+    ranges = {"6개월": 126, "1년": 252, "2년": 504, "5년": 1260}
+    choice = st.radio(
+        "조회 기간",
+        list(ranges),
+        index=1,
+        horizontal=True,
+        key=f"chart_range_{profile.code}",
+    )
+    subset = close.tail(ranges[choice])
+
+    st.subheader("주가와 이동평균선")
+    ma_colors = {5: "#F39C12", 20: "#E74C3C", 60: "#27AE60", 120: "#8E44AD"}
+    figure = go.Figure()
+    figure.add_trace(
+        go.Scatter(
+            x=subset.index,
+            y=subset.values,
+            mode="lines",
+            name="종가",
+            line=dict(color="#2E86DE", width=2),
+        )
+    )
+    for period, color in ma_colors.items():
+        series = mas[period].reindex(subset.index)
+        figure.add_trace(
+            go.Scatter(
+                x=series.index,
+                y=series.values,
+                mode="lines",
+                name=f"MA{period}",
+                line=dict(color=color, width=1.4),
+            )
+        )
+    if cross_date is not None and cross_date >= subset.index.min():
+        figure.add_vline(
+            x=cross_date,
+            line_width=1,
+            line_dash="dot",
+            line_color=cross_color,
+        )
+    figure.update_layout(
+        height=440,
+        margin=dict(l=10, r=10, t=20, b=10),
+        hovermode="x unified",
+        yaxis_title=f"주가({'달러' if _usd() else '원'})",
+        legend=dict(orientation="h", y=-0.18),
+    )
+    st.plotly_chart(figure, width="stretch", key=f"ma_chart_{profile.code}")
+
+    left, right = st.columns(2)
+    with left:
+        st.subheader("RSI (14)")
+        rsi_subset = rsi.reindex(subset.index)
+        rsi_figure = go.Figure()
+        rsi_figure.add_hrect(
+            y0=30,
+            y1=70,
+            fillcolor="rgba(148, 163, 184, 0.10)",
+            line_width=0,
+        )
+        rsi_figure.add_hline(
+            y=70, line_dash="dash", line_color="#DC2626", line_width=1
+        )
+        rsi_figure.add_hline(
+            y=30, line_dash="dash", line_color="#2563EB", line_width=1
+        )
+        rsi_figure.add_trace(
+            go.Scatter(
+                x=rsi_subset.index,
+                y=rsi_subset.values,
+                mode="lines",
+                name="RSI(14)",
+                line=dict(color="#8E44AD", width=1.8),
+            )
+        )
+        rsi_figure.update_layout(
+            height=300,
+            margin=dict(l=10, r=10, t=10, b=10),
+            hovermode="x unified",
+            showlegend=False,
+        )
+        rsi_figure.update_yaxes(range=[0, 100], title="RSI")
+        st.plotly_chart(
+            rsi_figure, width="stretch", key=f"rsi_chart_{profile.code}"
+        )
+
+    with right:
+        st.subheader("볼린저 밴드 (20, ±2σ)")
+        upper_subset = upper.reindex(subset.index)
+        lower_subset = lower.reindex(subset.index)
+        mid_subset = mid.reindex(subset.index)
+        band_figure = go.Figure()
+        band_figure.add_trace(
+            go.Scatter(
+                x=upper_subset.index,
+                y=upper_subset.values,
+                mode="lines",
+                name="상단 밴드",
+                line=dict(color="#9CA3AF", width=1),
+            )
+        )
+        band_figure.add_trace(
+            go.Scatter(
+                x=lower_subset.index,
+                y=lower_subset.values,
+                mode="lines",
+                name="하단 밴드",
+                line=dict(color="#9CA3AF", width=1),
+                fill="tonexty",
+                fillcolor="rgba(46, 134, 222, 0.12)",
+            )
+        )
+        band_figure.add_trace(
+            go.Scatter(
+                x=mid_subset.index,
+                y=mid_subset.values,
+                mode="lines",
+                name="중심선(20일)",
+                line=dict(color="#F59E0B", width=1.2, dash="dash"),
+            )
+        )
+        band_figure.add_trace(
+            go.Scatter(
+                x=subset.index,
+                y=subset.values,
+                mode="lines",
+                name="종가",
+                line=dict(color="#2E86DE", width=2),
+            )
+        )
+        band_figure.update_layout(
+            height=300,
+            margin=dict(l=10, r=10, t=10, b=10),
+            hovermode="x unified",
+            legend=dict(orientation="h", y=-0.25, font=dict(size=8)),
+        )
+        band_figure.update_yaxes(title=f"주가({'달러' if _usd() else '원'})")
+        st.plotly_chart(
+            band_figure, width="stretch", key=f"band_chart_{profile.code}"
+        )
+
+    st.divider()
+    st.subheader("현재 지표 요약")
+    bandwidth_window = bandwidth.tail(252).dropna()
+    bandwidth_percentile = (
+        float((bandwidth_window <= bandwidth_last).mean() * 100)
+        if not bandwidth_window.empty and pd.notna(bandwidth_last)
+        else float("nan")
+    )
+    summary = pd.DataFrame(
+        [
+            {"지표": "MA5", "값": fmt_price(mas[5].iloc[-1])},
+            {"지표": "MA20", "값": fmt_price(mas[20].iloc[-1])},
+            {"지표": "MA60", "값": fmt_price(mas[60].iloc[-1])},
+            {"지표": "MA120", "값": fmt_price(mas[120].iloc[-1])},
+            {"지표": "이동평균 배열", "값": alignment},
+            {"지표": "최근 크로스", "값": f"{cross_label}{cross_note}"},
+            {
+                "지표": "RSI (14)",
+                "값": f"{rsi_last:.1f} · {rsi_label}"
+                if pd.notna(rsi_last)
+                else "-",
+            },
+            {
+                "지표": "볼린저 %B",
+                "값": f"{pct_b_last * 100:.1f}% · {band_label}"
+                if pd.notna(pct_b_last)
+                else "-",
+            },
+            {
+                "지표": "밴드 폭",
+                "값": (
+                    f"{bandwidth_last * 100:.1f}% · 최근 1년 "
+                    f"{bandwidth_percentile:.0f}% 분위"
+                    if pd.notna(bandwidth_last)
+                    and pd.notna(bandwidth_percentile)
+                    else "-"
+                ),
+            },
+        ]
+    )
+    st.dataframe(summary, hide_index=True, width="stretch")
+
+    st.divider()
+    st.subheader("지표 설명")
+    with st.expander("이동평균선 · 골든크로스 · 정배열/역배열"):
+        st.markdown(
+            """
+- **5일선**: 최근 1주일 평균입니다. 단기 매매 흐름을 가장 민감하게 반영합니다.
+- **20일선**: 약 1개월 평균입니다. 단기 추세의 기준선으로 많이 사용합니다.
+- **60일선**: 약 3개월 평균입니다. 중기 추세를 판단합니다.
+- **120일선**: 약 6개월 평균입니다. 장기 추세의 방향을 보여줍니다.
+- **골든크로스**: 단기선(5일)이 장기선(20일)을 아래에서 위로 돌파한 상태입니다. 추세 전환의 참고 신호입니다.
+- **데드크로스**: 단기선이 장기선을 위에서 아래로 이탈한 상태입니다. 추세 약화의 참고 신호입니다.
+- **정배열**: 5일 > 20일 > 60일 > 120일 순으로 정렬된 상태입니다. 기간별 상승 추세가 일치합니다.
+- **역배열**: 5일 < 20일 < 60일 < 120일 순으로 정렬된 상태입니다. 기간별 하락 추세가 일치합니다.
+- **혼조**: 정배열도 역배열도 아닌 상태입니다. 추세 전환기이거나 횡보 구간일 수 있습니다.
+"""
+        )
+    with st.expander("RSI (상대강도지수)"):
+        st.markdown(
+            """
+RSI는 최근 14일간 **상승폭과 하락폭의 비율**을 0~100으로 나타낸 지표입니다.
+
+- **70 이상**: 과매수 구간. 단기 상승이 과열되었을 수 있습니다.
+- **50~70**: 상승 우위. 매수세가 조금 더 강한 구간입니다.
+- **30~50**: 하락 우위. 매도세가 조금 더 강한 구간입니다.
+- **30 이하**: 과매도 구간. 단기 하락이 과도했을 수 있습니다.
+
+RSI가 70을 넘어도 추세가 계속 강할 수 있고, 30 아래에서도 추가 하락할 수 있습니다.
+주가와 RSI가 반대로 움직이는 **다이버전스**는 추세 전환의 참고 신호로만 사용하세요.
+"""
+        )
+    with st.expander("볼린저 밴드"):
+        st.markdown(
+            """
+볼린저 밴드는 **20일 이동평균선**과 그 주변의 **표준편차 ±2배**로 만든 밴드입니다.
+
+- **중심선**: 20일 이동평균입니다.
+- **상단 밴드**: 중심선 + 2 × 표준편차입니다.
+- **하단 밴드**: 중심선 − 2 × 표준편차입니다.
+- **%B**: 현재 주가가 밴드 안에서 어디에 있는지 나타냅니다. 0%는 하단, 100%는 상단입니다.
+  - 100% 이상: 상단 밴드 이탈 (과열 가능)
+  - 80~100%: 상단 밴드 근접
+  - 20~80%: 밴드 내부
+  - 0~20%: 하단 밴드 근접
+  - 0% 이하: 하단 밴드 이탈 (과매도 가능)
+- **밴드 폭**: 밴드가 좁아지면 변동성 축소(스퀴즈), 넓어지면 변동성 확대입니다.
+
+밴드 이탈은 추세 지속의 신호일 수도 있고, 평균 회귀의 신호일 수도 있습니다.
+거래량과 추세를 함께 확인하세요.
+"""
+        )
+
+    st.caption(
+        "이 페이지의 지표는 과거 가격 데이터를 기반으로 한 참고 자료이며, "
+        "투자 판단과 책임은 사용자에게 있습니다."
+    )
+
+
 def _valuation_axis_upper(series: pd.Series, quantile: float = 0.97) -> float:
     """Readable y-axis cap that keeps one-off multiple spikes from flattening the line."""
     values = series.replace([np.inf, -np.inf], np.nan).dropna()
@@ -1508,7 +1966,7 @@ def render_sidebar() -> tuple[str, str, str] | None:
     st.sidebar.title("📈 Stock Valuation")
     page = st.sidebar.radio(
         "페이지",
-        ["대시보드", "기업 개요", "종목 스크리닝", "세부 재무 정보", "밸류에이션", "계산기준"],
+        ["대시보드", "기술적 분석", "기업 개요", "종목 스크리닝", "세부 재무 정보", "밸류에이션", "계산기준"],
         key="page",
     )
 
@@ -4556,13 +5014,23 @@ def render_valuation(bundle: ds.StockBundle) -> None:
             values = [float(row["적정주가"]) for row in rows if pd.notna(row["적정주가"])]
             if values:
                 average = float(np.mean(values))
+                average_upside = val.upside(average, profile.price)
+                upside_key = f"avg_upside_{profile.code}"
+                st.markdown(
+                    metric_color_style(
+                        upside_key, _upside_color(average_upside)
+                    ),
+                    unsafe_allow_html=True,
+                )
                 columns = st.columns(3)
                 columns[0].metric("평균 적정주가", fmt_price(average), border=True)
-                columns[1].metric(
-                    "평균 상승여력",
-                    fmt_pct(val.upside(average, profile.price), signed=True),
-                    border=True,
-                )
+                with columns[1]:
+                    with st.container(key=upside_key):
+                        st.metric(
+                            "평균 상승여력",
+                            fmt_pct(average_upside, signed=True),
+                            border=True,
+                        )
                 columns[2].metric("현재가", fmt_price(profile.price), border=True)
                 st.caption(
                     "평균은 각 모델의 가정에 따라 달라지며, 특히 EV/EBITDA 목표 배수의 영향을 크게 받습니다."
@@ -6666,24 +7134,33 @@ def render_company_overview(bundle: ds.StockBundle) -> None:
         st.info("컨센서스 데이터가 없습니다.")
     else:
         label = _recommendation_label(score)
-        columns = st.columns(4)
-        columns[0].metric(
-            "투자의견", f"{label} · {score:.2f}", border=True
-        )
-        columns[1].metric("목표주가 평균", fmt_price(target_mean), border=True)
-        columns[2].metric("목표주가 최고", fmt_price(target_high), border=True)
-        columns[3].metric("목표주가 최저", fmt_price(target_low), border=True)
-
         upside = (
             target_mean / profile.price - 1
             if pd.notna(target_mean) and pd.notna(profile.price) and profile.price > 0
             else float("nan")
         )
+        score_key = f"cns_score_{profile.code}"
+        upside_key = f"cns_upside_{profile.code}"
+        st.markdown(
+            metric_color_style(score_key, _recommendation_color(score))
+            + metric_color_style(upside_key, _upside_color(upside)),
+            unsafe_allow_html=True,
+        )
+        columns = st.columns(4)
+        with columns[0]:
+            with st.container(key=score_key):
+                st.metric("투자의견", f"{label} · {score:.2f}", border=True)
+        columns[1].metric("목표주가 평균", fmt_price(target_mean), border=True)
+        columns[2].metric("목표주가 최고", fmt_price(target_high), border=True)
+        columns[3].metric("목표주가 최저", fmt_price(target_low), border=True)
+
         caption_columns = st.columns(3)
         caption_columns[0].metric("현재가", fmt_price(profile.price), border=True)
-        caption_columns[1].metric(
-            "평균 목표가 대비", fmt_pct(upside, signed=True), border=True
-        )
+        with caption_columns[1]:
+            with st.container(key=upside_key):
+                st.metric(
+                    "평균 목표가 대비", fmt_pct(upside, signed=True), border=True
+                )
         caption_columns[2].metric("컨센서스 기준일", str(consensus_date), border=True)
         st.caption(
             "투자의견은 1(적극 매도)~5(적극 매수) 척도입니다. "
@@ -6746,6 +7223,7 @@ def main() -> None:
             """
             **제공 기능**
             - **대시보드**: 현재가, 시가총액, PER/PBR, 주가 추이, 실적·컨센서스
+            - **기술적 분석**: 5·20·60·120일선, 골든/데드크로스, RSI, 볼린저 밴드
             - **종목 스크리닝**: PER/PBR/ROE/마진/부채비율/배당/PEG 필터
             - **세부 재무 정보**: 손익계산서, 재무상태표, 현금흐름표, 주요 재무비율
             - **밸류에이션**: DCF(FCFF), RIM, EV/EBITDA와 민감도 분석
@@ -6772,6 +7250,8 @@ def main() -> None:
 
     if page == "대시보드":
         render_dashboard(bundle)
+    elif page == "기술적 분석":
+        render_chart_analysis(bundle)
     elif page == "기업 개요":
         render_company_overview(bundle)
     elif page == "세부 재무 정보":
