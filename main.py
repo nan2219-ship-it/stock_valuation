@@ -983,14 +983,19 @@ def compute_defaults(bundle: ds.StockBundle) -> dict[str, float]:
             year = int(estimate.get("year"))
         except (TypeError, ValueError):
             continue
-        if year <= forecast_year or year in consensus_years:
+        if year < forecast_year or year in consensus_years:
             continue
-        est_revenue = estimate.get("revenue")
-        if est_revenue is None or pd.isna(est_revenue) or est_revenue <= 0:
-            continue
+        est_revenue_raw = estimate.get("revenue")
+        has_revenue = (
+            est_revenue_raw is not None
+            and pd.notna(est_revenue_raw)
+            and float(est_revenue_raw) > 0
+        )
+        est_revenue = float(est_revenue_raw) if has_revenue else float("nan")
         is_fnguide = str(estimate.get("source", "")).lower() == "fnguide"
         explicit_ebit = estimate.get("ebit")
         explicit_net = estimate.get("net_income")
+        explicit_bps = estimate.get("bps")
         est_eps = estimate.get("eps")
         if est_eps is None or pd.isna(est_eps):
             if (
@@ -1002,36 +1007,50 @@ def compute_defaults(bundle: ds.StockBundle) -> dict[str, float]:
             ):
                 est_eps = float(explicit_net) / shares
             else:
-                continue
-        est_eps = float(est_eps)
-        # Yahoo only provides revenue/EPS, so its EBIT is a margin-based
-        # estimate. FnGuide provides operating income directly.
-        if explicit_ebit is not None and pd.notna(explicit_ebit):
-            est_ebit = float(explicit_ebit)
-            est_margin = est_ebit / est_revenue
+                est_eps = float("nan")
         else:
-            if not is_fnguide and est_eps <= 0:
-                continue
-            est_margin = (
-                base_margin if pd.notna(base_margin) else ebit_margin
-            )
-            est_ebit = (
-                est_revenue * est_margin if pd.notna(est_margin) else float("nan")
-            )
-        if not is_fnguide and est_eps <= 0:
+            est_eps = float(est_eps)
+        if (
+            not has_revenue
+            and explicit_ebit is None
+            and explicit_net is None
+            and pd.isna(est_eps)
+        ):
             continue
-        # Prefer EPS × our common share count to stay consistent with the
-        # per-share valuation, even when FnGuide's net income is consolidated.
+        if has_revenue:
+            if explicit_ebit is not None and pd.notna(explicit_ebit):
+                est_ebit = float(explicit_ebit)
+                est_margin = est_ebit / est_revenue
+            else:
+                if not is_fnguide and pd.notna(est_eps) and est_eps <= 0:
+                    continue
+                est_margin = (
+                    base_margin if pd.notna(base_margin) else ebit_margin
+                )
+                est_ebit = (
+                    est_revenue * est_margin
+                    if pd.notna(est_margin)
+                    else float("nan")
+                )
+        else:
+            est_ebit = (
+                float(explicit_ebit)
+                if explicit_ebit is not None and pd.notna(explicit_ebit)
+                else float("nan")
+            )
+            est_margin = float("nan")
+        if not is_fnguide and pd.notna(est_eps) and est_eps <= 0:
+            continue
         est_net = (
             est_eps * shares
-            if pd.notna(shares)
+            if pd.notna(est_eps) and pd.notna(shares)
             else (
                 float(explicit_net)
                 if explicit_net is not None and pd.notna(explicit_net)
                 else float("nan")
             )
         )
-        if est_eps > 0:
+        if pd.notna(est_eps) and est_eps > 0:
             est_payout = (
                 consensus_payout
                 if pd.notna(consensus_payout)
@@ -1042,11 +1061,12 @@ def compute_defaults(bundle: ds.StockBundle) -> dict[str, float]:
             est_payout = 0.0
         if pd.isna(est_payout) or not 0 <= est_payout <= 1:
             est_payout = payout
-        est_bps = (
-            rolling_bps + est_eps * (1 - est_payout)
-            if pd.notna(rolling_bps)
-            else float("nan")
-        )
+        if pd.notna(rolling_bps) and pd.notna(est_eps):
+            est_bps = rolling_bps + est_eps * (1 - est_payout)
+        elif explicit_bps is not None and pd.notna(explicit_bps):
+            est_bps = float(explicit_bps)
+        else:
+            est_bps = float("nan")
         consensus_years[year] = {
             "source": "FnGuide" if is_fnguide else "Yahoo",
             "revenue": float(est_revenue),
@@ -2937,6 +2957,12 @@ def compute_pegr(
                 growth,
                 f"{year0}E→{year1}E 컨센서스 EPS",
             )
+        if growth <= 0:
+            return (
+                float("nan"),
+                growth,
+                f"{year0}E→{year1}E 컨센서스 EPS",
+            )
 
     history: list[tuple[int, float]] = []
     growth_label = "EPS"
@@ -2959,6 +2985,12 @@ def compute_pegr(
                     growth,
                     f"{last_year}→{year}E 컨센서스 EPS",
                 )
+            if growth <= 0:
+                return (
+                    float("nan"),
+                    growth,
+                    f"{last_year}→{year}E 컨센서스 EPS",
+                )
 
     if len(history) >= 2:
         (year0, value0), (year1, value1) = history[0], history[-1]
@@ -2967,6 +2999,8 @@ def compute_pegr(
             growth = (value1 / value0) ** (1 / years) - 1
             if growth > 0 and pd.notna(per) and per > 0:
                 return per / (growth * 100), growth, f"최근 {years}년 {growth_label} CAGR"
+            if growth <= 0:
+                return float("nan"), growth, f"최근 {years}년 {growth_label} CAGR"
         (prev_year, prev_value), (last_year, last_value) = history[-2], history[-1]
         if (
             prev_value > 0
@@ -2978,6 +3012,8 @@ def compute_pegr(
             growth = last_value / prev_value - 1
             if growth > 0:
                 return per / (growth * 100), growth, f"최근 1년 {growth_label} 성장률"
+            if growth <= 0:
+                return float("nan"), growth, f"최근 1년 {growth_label} 성장률"
 
     return float("nan"), float("nan"), ""
 
@@ -3252,11 +3288,18 @@ def render_dashboard(bundle: ds.StockBundle) -> None:
     second_row[1].metric(
         "동일 업종 PBR", fmt_multiple(industry_pbr), border=True
     )
-    pegr_note = (
-        f"기준 1.0 · 성장률 {pegr_growth * 100:.1f}% · {pegr_basis}"
-        if pd.notna(pegr_growth) and pegr_basis
-        else "기준 1.0 · 성장률 0 이하 또는 데이터 부족"
-    )
+    if pd.notna(pegr) and pd.notna(pegr_growth) and pegr_basis:
+        pegr_note = (
+            f"기준 1.0 · 성장률 {pegr_growth * 100:.1f}% · {pegr_basis}"
+        )
+    elif pd.notna(pegr_growth) and pegr_growth <= 0 and pegr_basis:
+        pegr_note = (
+            f"N/M · EPS 성장률 {pegr_growth * 100:.1f}% (0 이하) · {pegr_basis}"
+        )
+    elif pd.isna(per) or per <= 0:
+        pegr_note = "N/M · PER 없음"
+    else:
+        pegr_note = "N/M · EPS 성장률 데이터 부족"
     with second_row[2]:
         render_metric_card(
             "PEGR",
@@ -3553,8 +3596,8 @@ def default_dcf_inputs(
         ebit = data.get("ebit")
         if pd.notna(revenue):
             consensus_revenues[int(year)] = float(revenue)
-        if pd.notna(ebit):
-            consensus_ebits[int(year)] = float(ebit)
+            if pd.notna(ebit):
+                consensus_ebits[int(year)] = float(ebit)
 
     return val.DCFInputs(
         base_revenue=defaults["revenue"],
@@ -7281,6 +7324,7 @@ def _screen_kr_row(row: pd.Series) -> dict[str, object]:
             else float("nan")
         ),
         "PEG": peg,
+        "EPSGrowth": growth,
     }
 
 
@@ -7782,6 +7826,18 @@ def render_screener() -> None:
     def _cell(value: float, digits: int = 1) -> str:
         return "N/M" if pd.isna(value) else f"{value:,.{digits}f}"
 
+    def _peg_reason(row: pd.Series) -> str:
+        peg = row.get("PEG", float("nan"))
+        per_value = row.get("PER", float("nan"))
+        growth = row.get("EPSGrowth", float("nan"))
+        if pd.notna(peg):
+            return "-"
+        if pd.isna(per_value) or (pd.notna(per_value) and per_value <= 0):
+            return "PER 없음"
+        if pd.notna(growth) and growth <= 0:
+            return f"EPS {growth * 100:.1f}%"
+        return "데이터 부족"
+
     table = pd.DataFrame(
         {
             "코드": view["Code"],
@@ -7799,9 +7855,13 @@ def render_screener() -> None:
                 lambda value: _cell(value, 2)
             ),
             "PEG": view["PEG"].map(lambda value: _cell(value, 2)),
+            "PEG 사유": view.apply(_peg_reason, axis=1),
         }
     )
     st.dataframe(table, hide_index=True, width="stretch")
+    st.caption(
+        "PEG 사유는 최근 연간 EPS CAGR 기준입니다. 성장률이 0 이하이거나 PER이 없으면 N/M입니다."
+    )
 
     st.download_button(
         "CSV 다운로드",

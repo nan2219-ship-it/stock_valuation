@@ -1565,17 +1565,23 @@ def fetch_fnguide_consensus(code: str) -> list[dict]:
         except (TypeError, ValueError):
             continue
         revenue = _to_float(row.get("SALES"))
-        if pd.isna(revenue) or revenue <= 0:
-            continue
         ebit = _to_float(row.get("OP"))
         eps = _to_float(row.get("EPS"))
         net_income = _to_float(row.get("NP"))
         bps = _to_float(row.get("BPS"))
+        # Banks and financial holdings often leave revenue blank while still
+        # providing operating income, net income, EPS and BPS.
+        if pd.isna(ebit) and pd.isna(eps) and pd.isna(net_income):
+            continue
         estimates.append(
             {
                 "period": "estimate",
                 "year": year,
-                "revenue": revenue * 1e8,
+                "revenue": (
+                    float(revenue) * 1e8
+                    if pd.notna(revenue) and revenue > 0
+                    else None
+                ),
                 "ebit": ebit * 1e8 if pd.notna(ebit) else None,
                 "eps": eps if pd.notna(eps) else None,
                 "net_income": net_income * 1e8 if pd.notna(net_income) else None,
@@ -1640,6 +1646,7 @@ def _naver_finance_frame(
     frame: pd.DataFrame | None,
     consensus: set[str],
     items: tuple[str, ...],
+    scale: float = 1.0,
 ) -> pd.DataFrame:
     """Convert Naver mobile statement rows (억원) into a period-indexed frame."""
     if frame is None or frame.empty:
@@ -1657,11 +1664,18 @@ def _naver_finance_frame(
                 continue
             value = frame.loc[item, column]
             if pd.notna(value):
-                values[item] = float(value)
+                values[item] = float(value) * scale
         if values:
             rows[stamp] = values
     out = pd.DataFrame.from_dict(rows, orient="index").sort_index()
-    return out.rename(columns={"EPS": "BasicEPS"})
+    return out.rename(
+        columns={
+            "EPS": "BasicEPS",
+            "매출액": "TotalRevenue",
+            "영업이익": "OperatingIncome",
+            "당기순이익": "NetIncome",
+        }
+    )
 
 
 def _merge_period_frame(
@@ -1929,6 +1943,13 @@ def build_bundle(
 
         naver_extra = _naver_finance_frame(naver_annual, consensus, ("EPS", "BPS"))
         annual = _merge_period_frame(annual, naver_extra)
+        naver_financial_rows = _naver_finance_frame(
+            naver_annual,
+            consensus,
+            ("매출액", "영업이익", "당기순이익"),
+            scale=1e8,
+        )
+        annual = _merge_period_frame(annual, naver_financial_rows)
 
         if not price or pd.isna(price):
             price = metrics.get("close_price", float("nan"))
@@ -1953,13 +1974,18 @@ def build_bundle(
         # FnGuide consensus (2026E~2028E) is richer than Yahoo's 0y/+1y:
         # it includes operating income and net income, not just revenue/EPS.
         consensus_estimates = fetch_fnguide_consensus(code)
-        if len(consensus_estimates) < 2:
+        needs_yahoo = len(consensus_estimates) < 2 or any(
+            estimate.get("revenue") is None
+            or pd.isna(estimate.get("revenue"))
+            for estimate in consensus_estimates
+        )
+        if needs_yahoo:
             try:
                 kr_quote = fetch_yahoo_quote(symbol)
             except Exception:
                 kr_quote = {}
-            existing_years = {
-                int(estimate["year"])
+            by_year = {
+                int(estimate["year"]): estimate
                 for estimate in consensus_estimates
                 if estimate.get("year")
             }
@@ -1968,7 +1994,13 @@ def build_bundle(
                     year = int(estimate.get("year"))
                 except (TypeError, ValueError):
                     continue
-                if year not in existing_years:
+                if year in by_year:
+                    row = by_year[year]
+                    if row.get("revenue") is None or pd.isna(row.get("revenue")):
+                        row["revenue"] = estimate.get("revenue")
+                    if row.get("eps") is None or pd.isna(row.get("eps")):
+                        row["eps"] = estimate.get("eps")
+                else:
                     consensus_estimates.append(estimate)
             consensus_estimates.sort(key=lambda item: int(item.get("year") or 0))
 
