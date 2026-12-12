@@ -1584,6 +1584,181 @@ def _trendline_value(info: dict[str, object], date: pd.Timestamp) -> float:
     ).days
 
 
+def _technical_buy_zone(
+    current: float,
+    atr_value: float,
+    supports: list[dict[str, object]],
+    mas: dict[int, pd.Series],
+    lower_band: float,
+    trend_support: float,
+    rsi_value: float,
+    pct_b: float,
+    alignment: str,
+) -> dict[str, object] | None:
+    """Cluster technical support levels into a reference buy zone."""
+    if atr_value <= 0 or pd.isna(current) or current <= 0:
+        return None
+    candidates: list[dict[str, object]] = []
+    for zone in supports:
+        mid = (float(zone["low"]) + float(zone["high"])) / 2
+        weight = 2.5 + min(2, int(zone["touches"])) * 0.5
+        if mid >= current:
+            weight = 1.0
+        candidates.append(
+            {
+                "label": "지지 구간" if mid < current else "저항 구간",
+                "low": float(zone["low"]),
+                "high": float(zone["high"]),
+                "weight": weight,
+            }
+        )
+    for period, weight in ((20, 1.5), (60, 2.0), (120, 2.5)):
+        value = mas[period].iloc[-1]
+        if pd.notna(value) and float(value) < current:
+            candidates.append(
+                {
+                    "label": f"MA{period}",
+                    "low": float(value) - atr_value * 0.25,
+                    "high": float(value) + atr_value * 0.25,
+                    "weight": weight,
+                }
+            )
+    if pd.notna(lower_band) and lower_band < current:
+        candidates.append(
+            {
+                "label": "볼린저 하단",
+                "low": float(lower_band) - atr_value * 0.2,
+                "high": float(lower_band) + atr_value * 0.2,
+                "weight": 2.0,
+            }
+        )
+    if pd.notna(trend_support) and trend_support < current:
+        candidates.append(
+            {
+                "label": "상승 추세선",
+                "low": float(trend_support) - atr_value * 0.25,
+                "high": float(trend_support) + atr_value * 0.25,
+                "weight": 3.0,
+            }
+        )
+    if not candidates:
+        return None
+
+    clusters: list[dict[str, object]] = []
+    for candidate in sorted(candidates, key=lambda item: (float(item["low"]) + float(item["high"])) / 2):
+        mid = (float(candidate["low"]) + float(candidate["high"])) / 2
+        placed = False
+        for cluster in clusters:
+            cluster_mid = float(cluster["mid"])
+            if abs(mid - cluster_mid) <= max(atr_value * 0.8, cluster_mid * 0.012):
+                cluster["items"].append(candidate)
+                cluster["low"] = min(float(cluster["low"]), float(candidate["low"]))
+                cluster["high"] = max(float(cluster["high"]), float(candidate["high"]))
+                cluster["mid"] = (
+                    float(cluster["low"]) + float(cluster["high"])
+                ) / 2
+                cluster["weight"] = float(cluster["weight"]) + float(
+                    candidate["weight"]
+                )
+                placed = True
+                break
+        if not placed:
+            clusters.append(
+                {
+                    "items": [candidate],
+                    "low": float(candidate["low"]),
+                    "high": float(candidate["high"]),
+                    "mid": mid,
+                    "weight": float(candidate["weight"]),
+                }
+            )
+
+    clusters = [cluster for cluster in clusters if float(cluster["weight"]) > 0]
+    if not clusters:
+        return None
+
+    def cluster_distance(cluster: dict[str, object]) -> float:
+        return abs(float(cluster["mid"]) / current - 1)
+
+    inside = [
+        cluster
+        for cluster in clusters
+        if float(cluster["low"]) <= current <= float(cluster["high"])
+    ]
+    below = [cluster for cluster in clusters if float(cluster["high"]) < current]
+    above = [cluster for cluster in clusters if float(cluster["low"]) > current]
+    if inside:
+        strong_inside = [
+            cluster for cluster in inside if float(cluster["weight"]) >= 3.0
+        ]
+    else:
+        strong_inside = []
+    if strong_inside:
+        zone = max(strong_inside, key=lambda cluster: float(cluster["weight"]))
+    elif below:
+        zone = max(
+            below,
+            key=lambda cluster: (
+                float(cluster["weight"]),
+                -cluster_distance(cluster),
+            ),
+        )
+    elif inside:
+        zone = max(inside, key=lambda cluster: float(cluster["weight"]))
+    elif above:
+        zone = min(above, key=cluster_distance)
+    else:
+        return None
+    low = float(zone["low"])
+    high = float(zone["high"])
+    if high - low < atr_value * 0.5:
+        center = (low + high) / 2
+        low, high = center - atr_value * 0.25, center + atr_value * 0.25
+    center = (low + high) / 2
+    labels = [str(item["label"]) for item in zone["items"]]
+
+    if current < low:
+        position = "구간 아래"
+    elif current > high:
+        position = "구간 위"
+    else:
+        position = "구간 내"
+    distance = current / center - 1
+    score = min(45.0, float(zone["weight"]) * 7.0)
+    if 30 <= rsi_value < 50:
+        score += 20
+    elif 50 <= rsi_value < 60:
+        score += 10
+    elif rsi_value < 30:
+        score += 10
+    if pd.notna(pct_b):
+        if pct_b < 0.2:
+            score += 15
+        elif pct_b < 0.4:
+            score += 10
+        elif pct_b < 0.6:
+            score += 5
+    if alignment == "정배열":
+        score += 15
+    elif alignment == "혼조":
+        score += 5
+    elif alignment == "역배열":
+        score -= 10
+    if abs(distance) <= 0.05:
+        score += 5
+    score = max(0.0, min(100.0, score))
+    return {
+        "low": low,
+        "high": high,
+        "center": center,
+        "position": position,
+        "distance": distance,
+        "score": score,
+        "labels": labels,
+        "touches": len(zone["items"]),
+    }
+
+
 def render_chart_analysis(bundle: ds.StockBundle) -> None:
     profile = bundle.profile
     _set_currency(profile.currency)
@@ -2023,6 +2198,106 @@ def render_chart_analysis(bundle: ds.StockBundle) -> None:
             f"주요 변곡점 {len(pivot_highs)}개 고점 · {len(pivot_lows)}개 저점 기준 · "
             f"ATR {fmt_price(atr_value)}"
         )
+
+        buy_zone = _technical_buy_zone(
+            last_close,
+            atr_value,
+            zones,
+            mas,
+            float(lower.iloc[-1]) if pd.notna(lower.iloc[-1]) else float("nan"),
+            _trendline_value(uptrend, subset.index[-1])
+            if uptrend is not None
+            else float("nan"),
+            rsi_last,
+            pct_b_last,
+            alignment,
+        )
+        st.subheader("기술적 매수 참고 구간")
+        if buy_zone is None:
+            st.info(
+                "현재가 아래에서 지지 후보를 찾지 못했습니다. 조회 기간을 늘리거나 "
+                "다른 종목으로 확인해 보세요."
+            )
+        else:
+            position = str(buy_zone["position"])
+            position_color = {
+                "구간 내": "#15803D",
+                "구간 위": "#B45309",
+                "구간 아래": "#DC2626",
+            }.get(position, "#6B7280")
+            score = float(buy_zone["score"])
+            score_color = (
+                "#15803D" if score >= 70 else ("#B45309" if score >= 50 else "#6B7280")
+            )
+            position_key = f"buy_position_{profile.code}"
+            score_key = f"buy_score_{profile.code}"
+            zone_key = f"buy_zone_{profile.code}"
+            st.markdown(
+                metric_color_style(position_key, position_color)
+                + metric_color_style(score_key, score_color)
+                + (
+                    f"<style>.st-key-{zone_key} [data-testid='stMetricValue'] "
+                    "{ font-size: 1.05rem; line-height: 1.3; }</style>"
+                ),
+                unsafe_allow_html=True,
+            )
+            zone_columns = st.columns(4)
+            with zone_columns[0]:
+                with st.container(key=zone_key):
+                    st.metric(
+                        "매수 참고 구간",
+                        f"{fmt_price(float(buy_zone['low']))} ~ "
+                        f"{fmt_price(float(buy_zone['high']))}",
+                        border=True,
+                    )
+            with zone_columns[1]:
+                with st.container(key=position_key):
+                    st.metric("현재가 위치", position, border=True)
+            zone_columns[2].metric(
+                "구간 중심 대비",
+                fmt_pct(float(buy_zone["distance"]), signed=True),
+                border=True,
+            )
+            with zone_columns[3]:
+                with st.container(key=score_key):
+                    st.metric(
+                        "매수 매력도",
+                        f"{score:.0f}/100",
+                        border=True,
+                    )
+            labels = ", ".join(str(label) for label in buy_zone["labels"])
+            distance_text = fmt_pct(float(buy_zone["distance"]), signed=True)
+            if position == "구간 위":
+                guidance = (
+                    f"현재가가 참고 구간 중심보다 {distance_text} 높습니다. "
+                    "조정 시 구간 접근 여부와 지지 반응을 확인하세요."
+                )
+            elif position == "구간 내":
+                guidance = (
+                    "현재가가 참고 구간 안에 있습니다. 지지 여부와 거래량을 함께 확인하세요."
+                )
+            else:
+                guidance = (
+                    f"현재가가 참고 구간 중심보다 {distance_text} 낮습니다. "
+                    "지지선 이탈인지 속임수인지 확인이 필요합니다."
+                )
+            st.caption(guidance)
+            st.caption(f"구성: {labels} · 겹친 지지 {int(buy_zone['touches'])}개")
+            with st.expander("기술적 매수 구간 계산 기준"):
+                st.markdown(
+                    """
+- **후보 수집**: 지지 구간, MA20·MA60·MA120, 볼린저 하단, 상승 추세선을 현재가 아래에서 모읍니다.
+- **구간 묶기**: 후보 간격이 ATR의 0.8배 이내로 겹치면 하나의 가격대로 합칩니다.
+- **구간 선택**: 겹친 후보의 가중치 합이 가장 큰 구간을 사용합니다.
+  - 지지 구간: 터치가 많을수록 높은 가중치
+  - MA120·MA60: 장기 지지일수록 높은 가중치
+  - 볼린저 하단·중심, 상승 추세선: 보조 가중치
+- **매수 매력도(0~100)**: 겹친 지지 가중치(최대 45) + RSI 위치(최대 20) + 볼린저 %B(최대 15) + 이동평균 배열(최대 15) + 현재가 근접(5). 역배열이면 감점합니다.
+- **현재가 위치**: 현재가가 구간 안이면 `구간 내`, 위면 `구간 위`, 아래면 `구간 아래`입니다.
+
+이 구간은 과거 지지와 지표를 조합한 **기술적 참고값**입니다. 실적·밸류에이션·거래량과 함께 확인하고, 단독으로 매매하지 마세요.
+"""
+                )
 
     with st.expander("지지·저항 구간과 추세선 그리는 법"):
         st.markdown(
