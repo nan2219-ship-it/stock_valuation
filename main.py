@@ -1759,6 +1759,174 @@ def _technical_buy_zone(
     }
 
 
+def _technical_level_data(
+    prices: pd.DataFrame, close: pd.Series, choice: str
+) -> dict[str, object]:
+    """Pivot-based support/resistance zones and trendlines for one range."""
+    ranges = {"6개월": 126, "1년": 252, "2년": 504, "5년": 1260}
+    orders = {"6개월": 4, "1년": 5, "2년": 7, "5년": 10}
+    subset = close.tail(ranges.get(choice, 252))
+    subset_prices = prices.loc[subset.index]
+    atr_value = _atr(subset_prices)
+    pivot_highs, pivot_lows = _pivot_points(
+        subset_prices, orders.get(choice, 5)
+    )
+
+    raw_zones = _cluster_zones(pivot_highs, atr_value) + _cluster_zones(
+        pivot_lows, atr_value
+    )
+    zones: list[dict[str, object]] = []
+    for zone in raw_zones:
+        for existing in zones:
+            if not (
+                float(zone["high"]) < float(existing["low"])
+                or float(zone["low"]) > float(existing["high"])
+            ):
+                existing["low"] = min(float(existing["low"]), float(zone["low"]))
+                existing["high"] = max(
+                    float(existing["high"]), float(zone["high"])
+                )
+                existing["mid"] = (
+                    float(existing["low"]) + float(existing["high"])
+                ) / 2
+                existing["touches"] = int(existing["touches"]) + int(
+                    zone["touches"]
+                )
+                break
+        else:
+            zones.append(dict(zone))
+
+    last_close = float(close.iloc[-1])
+    supports = sorted(
+        [zone for zone in zones if float(zone["high"]) < last_close],
+        key=lambda zone: last_close - float(zone["high"]),
+    )[:2]
+    resistances = sorted(
+        [zone for zone in zones if float(zone["low"]) > last_close],
+        key=lambda zone: float(zone["low"]) - last_close,
+    )[:2]
+    inside_zones = [
+        zone
+        for zone in zones
+        if float(zone["low"]) <= last_close <= float(zone["high"])
+    ]
+
+    uptrend = _best_trendline(pivot_lows, atr_value, ascending=True)
+    if uptrend is not None and last_close < _trendline_value(
+        uptrend, subset.index[-1]
+    ) - atr_value * 0.5:
+        uptrend = None
+    downtrend = _best_trendline(pivot_highs, atr_value, ascending=False)
+    if downtrend is not None and last_close > _trendline_value(
+        downtrend, subset.index[-1]
+    ) + atr_value * 0.5:
+        downtrend = None
+    return {
+        "subset": subset,
+        "subset_prices": subset_prices,
+        "atr_value": atr_value,
+        "pivot_highs": pivot_highs,
+        "pivot_lows": pivot_lows,
+        "zones": zones,
+        "supports": supports,
+        "resistances": resistances,
+        "inside_zones": inside_zones,
+        "uptrend": uptrend,
+        "downtrend": downtrend,
+    }
+
+
+def _render_buy_zone(
+    profile: ds.StockProfile, buy_zone: dict[str, object] | None
+) -> None:
+    st.subheader("기술적 매수 참고 구간")
+    if buy_zone is None:
+        st.info(
+            "현재가 아래에서 지지 후보를 찾지 못했습니다. 조회 기간을 늘리거나 "
+            "다른 종목으로 확인해 보세요."
+        )
+        return
+    position = str(buy_zone["position"])
+    position_color = {
+        "구간 내": "#15803D",
+        "구간 위": "#B45309",
+        "구간 아래": "#DC2626",
+    }.get(position, "#6B7280")
+    score = float(buy_zone["score"])
+    score_color = (
+        "#15803D" if score >= 70 else ("#B45309" if score >= 50 else "#6B7280")
+    )
+    position_key = f"buy_position_{profile.code}"
+    score_key = f"buy_score_{profile.code}"
+    zone_key = f"buy_zone_{profile.code}"
+    st.markdown(
+        metric_color_style(position_key, position_color)
+        + metric_color_style(score_key, score_color)
+        + (
+            f"<style>.st-key-{zone_key} [data-testid='stMetricValue'] "
+            "{ line-height: 1.2; }</style>"
+        ),
+        unsafe_allow_html=True,
+    )
+    zone_columns = st.columns(4)
+    with zone_columns[0]:
+        with st.container(key=zone_key):
+            st.metric(
+                "매수 참고 구간",
+                f"{fmt_price(float(buy_zone['low']))}  \n"
+                f"~ {fmt_price(float(buy_zone['high']))}",
+                border=True,
+            )
+    with zone_columns[1]:
+        with st.container(key=position_key):
+            st.metric("현재가 위치", position, border=True)
+    zone_columns[2].metric(
+        "구간 중심 대비",
+        fmt_pct(float(buy_zone["distance"]), signed=True),
+        border=True,
+    )
+    with zone_columns[3]:
+        with st.container(key=score_key):
+            st.metric(
+                "매수 매력도",
+                f"{score:.0f}/100",
+                border=True,
+            )
+    labels = ", ".join(str(label) for label in buy_zone["labels"])
+    distance_text = fmt_pct(float(buy_zone["distance"]), signed=True)
+    if position == "구간 위":
+        guidance = (
+            f"현재가가 참고 구간 중심보다 {distance_text} 높습니다. "
+            "조정 시 구간 접근 여부와 지지 반응을 확인하세요."
+        )
+    elif position == "구간 내":
+        guidance = (
+            "현재가가 참고 구간 안에 있습니다. 지지 여부와 거래량을 함께 확인하세요."
+        )
+    else:
+        guidance = (
+            f"현재가가 참고 구간 중심보다 {distance_text} 낮습니다. "
+            "지지선 이탈인지 속임수인지 확인이 필요합니다."
+        )
+    st.caption(guidance)
+    st.caption(f"구성: {labels} · 겹친 지지 {int(buy_zone['touches'])}개")
+    with st.expander("기술적 매수 구간 계산 기준"):
+        st.markdown(
+            """
+- **후보 수집**: 지지 구간, MA20·MA60·MA120, 볼린저 하단, 상승 추세선을 현재가 아래에서 모읍니다.
+- **구간 묶기**: 후보 간격이 ATR의 0.8배 이내로 겹치면 하나의 가격대로 합칩니다.
+- **구간 선택**: 겹친 후보의 가중치 합이 가장 큰 구간을 사용합니다.
+  - 지지 구간: 터치가 많을수록 높은 가중치
+  - MA120·MA60: 장기 지지일수록 높은 가중치
+  - 볼린저 하단, 상승 추세선: 보조 가중치
+- **매수 매력도(0~100)**: 겹친 지지 가중치(최대 45) + RSI 위치(최대 20) + 볼린저 %B(최대 15) + 이동평균 배열(최대 15) + 현재가 근접(5). 역배열이면 감점합니다.
+- **현재가 위치**: 현재가가 구간 안이면 `구간 내`, 위면 `구간 위`, 아래면 `구간 아래`입니다.
+
+이 구간은 과거 지지와 지표를 조합한 **기술적 참고값**입니다. 실적·밸류에이션·거래량과 함께 확인하고, 단독으로 매매하지 마세요.
+"""
+        )
+
+
 def render_chart_analysis(bundle: ds.StockBundle) -> None:
     profile = bundle.profile
     _set_currency(profile.currency)
@@ -1882,6 +2050,29 @@ def render_chart_analysis(bundle: ds.StockBundle) -> None:
         f"볼린저 {band_label}"
     )
 
+    range_key = f"chart_range_{profile.code}"
+    zone_choice = st.session_state.get(range_key, "1년")
+    if zone_choice not in ("6개월", "1년", "2년", "5년"):
+        zone_choice = "1년"
+    zone_levels = _technical_level_data(prices, close, zone_choice)
+    zone_trend_support = (
+        _trendline_value(zone_levels["uptrend"], zone_levels["subset"].index[-1])
+        if zone_levels["uptrend"] is not None
+        else float("nan")
+    )
+    buy_zone = _technical_buy_zone(
+        last_close,
+        float(zone_levels["atr_value"]),
+        zone_levels["zones"],
+        mas,
+        float(lower.iloc[-1]) if pd.notna(lower.iloc[-1]) else float("nan"),
+        zone_trend_support,
+        rsi_last,
+        pct_b_last,
+        alignment,
+    )
+    _render_buy_zone(profile, buy_zone)
+
     ranges = {"6개월": 126, "1년": 252, "2년": 504, "5년": 1260}
     choice = st.radio(
         "조회 기간",
@@ -1939,61 +2130,18 @@ def render_chart_analysis(bundle: ds.StockBundle) -> None:
         help="주요 고점·저점(꼬리 기준)을 연결해 지지·저항 구간과 추세선을 자동으로 계산합니다.",
     )
     if show_levels:
-        pivot_order = {"6개월": 4, "1년": 5, "2년": 7, "5년": 10}[choice]
-        subset_prices = prices.loc[subset.index]
-        atr_value = _atr(subset_prices)
-        pivot_highs, pivot_lows = _pivot_points(subset_prices, pivot_order)
-
-        raw_zones = _cluster_zones(pivot_highs, atr_value) + _cluster_zones(
-            pivot_lows, atr_value
-        )
-        zones: list[dict[str, object]] = []
-        for zone in raw_zones:
-            for existing in zones:
-                if not (
-                    float(zone["high"]) < float(existing["low"])
-                    or float(zone["low"]) > float(existing["high"])
-                ):
-                    existing["low"] = min(
-                        float(existing["low"]), float(zone["low"])
-                    )
-                    existing["high"] = max(
-                        float(existing["high"]), float(zone["high"])
-                    )
-                    existing["mid"] = (
-                        float(existing["low"]) + float(existing["high"])
-                    ) / 2
-                    existing["touches"] = int(existing["touches"]) + int(
-                        zone["touches"]
-                    )
-                    break
-            else:
-                zones.append(dict(zone))
-
-        supports = sorted(
-            [zone for zone in zones if float(zone["high"]) < last_close],
-            key=lambda zone: last_close - float(zone["high"]),
-        )[:2]
-        resistances = sorted(
-            [zone for zone in zones if float(zone["low"]) > last_close],
-            key=lambda zone: float(zone["low"]) - last_close,
-        )[:2]
-        inside_zones = [
-            zone
-            for zone in zones
-            if float(zone["low"]) <= last_close <= float(zone["high"])
-        ]
-
-        uptrend = _best_trendline(pivot_lows, atr_value, ascending=True)
-        if uptrend is not None and last_close < _trendline_value(
-            uptrend, subset.index[-1]
-        ) - atr_value * 0.5:
-            uptrend = None
-        downtrend = _best_trendline(pivot_highs, atr_value, ascending=False)
-        if downtrend is not None and last_close > _trendline_value(
-            downtrend, subset.index[-1]
-        ) + atr_value * 0.5:
-            downtrend = None
+        levels = _technical_level_data(prices, close, choice)
+        subset = levels["subset"]
+        subset_prices = levels["subset_prices"]
+        atr_value = float(levels["atr_value"])
+        pivot_highs = levels["pivot_highs"]
+        pivot_lows = levels["pivot_lows"]
+        zones = levels["zones"]
+        supports = levels["supports"]
+        resistances = levels["resistances"]
+        inside_zones = levels["inside_zones"]
+        uptrend = levels["uptrend"]
+        downtrend = levels["downtrend"]
 
         level_figure = go.Figure()
         has_ohlc = all(
@@ -2198,106 +2346,6 @@ def render_chart_analysis(bundle: ds.StockBundle) -> None:
             f"주요 변곡점 {len(pivot_highs)}개 고점 · {len(pivot_lows)}개 저점 기준 · "
             f"ATR {fmt_price(atr_value)}"
         )
-
-        buy_zone = _technical_buy_zone(
-            last_close,
-            atr_value,
-            zones,
-            mas,
-            float(lower.iloc[-1]) if pd.notna(lower.iloc[-1]) else float("nan"),
-            _trendline_value(uptrend, subset.index[-1])
-            if uptrend is not None
-            else float("nan"),
-            rsi_last,
-            pct_b_last,
-            alignment,
-        )
-        st.subheader("기술적 매수 참고 구간")
-        if buy_zone is None:
-            st.info(
-                "현재가 아래에서 지지 후보를 찾지 못했습니다. 조회 기간을 늘리거나 "
-                "다른 종목으로 확인해 보세요."
-            )
-        else:
-            position = str(buy_zone["position"])
-            position_color = {
-                "구간 내": "#15803D",
-                "구간 위": "#B45309",
-                "구간 아래": "#DC2626",
-            }.get(position, "#6B7280")
-            score = float(buy_zone["score"])
-            score_color = (
-                "#15803D" if score >= 70 else ("#B45309" if score >= 50 else "#6B7280")
-            )
-            position_key = f"buy_position_{profile.code}"
-            score_key = f"buy_score_{profile.code}"
-            zone_key = f"buy_zone_{profile.code}"
-            st.markdown(
-                metric_color_style(position_key, position_color)
-                + metric_color_style(score_key, score_color)
-                + (
-                    f"<style>.st-key-{zone_key} [data-testid='stMetricValue'] "
-                    "{ font-size: 1.05rem; line-height: 1.3; }</style>"
-                ),
-                unsafe_allow_html=True,
-            )
-            zone_columns = st.columns(4)
-            with zone_columns[0]:
-                with st.container(key=zone_key):
-                    st.metric(
-                        "매수 참고 구간",
-                        f"{fmt_price(float(buy_zone['low']))} ~ "
-                        f"{fmt_price(float(buy_zone['high']))}",
-                        border=True,
-                    )
-            with zone_columns[1]:
-                with st.container(key=position_key):
-                    st.metric("현재가 위치", position, border=True)
-            zone_columns[2].metric(
-                "구간 중심 대비",
-                fmt_pct(float(buy_zone["distance"]), signed=True),
-                border=True,
-            )
-            with zone_columns[3]:
-                with st.container(key=score_key):
-                    st.metric(
-                        "매수 매력도",
-                        f"{score:.0f}/100",
-                        border=True,
-                    )
-            labels = ", ".join(str(label) for label in buy_zone["labels"])
-            distance_text = fmt_pct(float(buy_zone["distance"]), signed=True)
-            if position == "구간 위":
-                guidance = (
-                    f"현재가가 참고 구간 중심보다 {distance_text} 높습니다. "
-                    "조정 시 구간 접근 여부와 지지 반응을 확인하세요."
-                )
-            elif position == "구간 내":
-                guidance = (
-                    "현재가가 참고 구간 안에 있습니다. 지지 여부와 거래량을 함께 확인하세요."
-                )
-            else:
-                guidance = (
-                    f"현재가가 참고 구간 중심보다 {distance_text} 낮습니다. "
-                    "지지선 이탈인지 속임수인지 확인이 필요합니다."
-                )
-            st.caption(guidance)
-            st.caption(f"구성: {labels} · 겹친 지지 {int(buy_zone['touches'])}개")
-            with st.expander("기술적 매수 구간 계산 기준"):
-                st.markdown(
-                    """
-- **후보 수집**: 지지 구간, MA20·MA60·MA120, 볼린저 하단, 상승 추세선을 현재가 아래에서 모읍니다.
-- **구간 묶기**: 후보 간격이 ATR의 0.8배 이내로 겹치면 하나의 가격대로 합칩니다.
-- **구간 선택**: 겹친 후보의 가중치 합이 가장 큰 구간을 사용합니다.
-  - 지지 구간: 터치가 많을수록 높은 가중치
-  - MA120·MA60: 장기 지지일수록 높은 가중치
-  - 볼린저 하단·중심, 상승 추세선: 보조 가중치
-- **매수 매력도(0~100)**: 겹친 지지 가중치(최대 45) + RSI 위치(최대 20) + 볼린저 %B(최대 15) + 이동평균 배열(최대 15) + 현재가 근접(5). 역배열이면 감점합니다.
-- **현재가 위치**: 현재가가 구간 안이면 `구간 내`, 위면 `구간 위`, 아래면 `구간 아래`입니다.
-
-이 구간은 과거 지지와 지표를 조합한 **기술적 참고값**입니다. 실적·밸류에이션·거래량과 함께 확인하고, 단독으로 매매하지 마세요.
-"""
-                )
 
     with st.expander("지지·저항 구간과 추세선 그리는 법"):
         st.markdown(
