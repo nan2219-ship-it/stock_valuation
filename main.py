@@ -17,6 +17,7 @@ import re
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
+from plotly.offline import get_plotlyjs
 import streamlit as st
 
 import data_sources as ds
@@ -187,6 +188,82 @@ def _report_metrics(items: list[tuple[str, str]]) -> str:
     return f"<div class='metrics'>{cells}</div>"
 
 
+# Charts rendered on the current page are kept in session state so the report
+# builder can reuse the exact same figures instead of re-implementing charts.
+def _chart_cache() -> dict[str, go.Figure]:
+    cache = st.session_state.get("_report_chart_cache")
+    if not isinstance(cache, dict):
+        cache = {}
+        st.session_state["_report_chart_cache"] = cache
+    return cache
+
+
+def _report_cache() -> dict[str, object]:
+    cache = st.session_state.get("_report_data_cache")
+    if not isinstance(cache, dict):
+        cache = {}
+        st.session_state["_report_data_cache"] = cache
+    return cache
+
+
+def _show_chart(figure: go.Figure, key: str | None = None, **kwargs) -> None:
+    if key:
+        _chart_cache()[key] = figure
+    st.plotly_chart(figure, **kwargs)
+
+
+def _cached_chart(key: str) -> go.Figure | None:
+    figure = _chart_cache().get(key)
+    return figure if isinstance(figure, go.Figure) else None
+
+
+def _report_chart(
+    figure: go.Figure | None,
+    caption: str | None = None,
+) -> str:
+    if figure is None:
+        return ""
+    try:
+        chart_html = figure.to_html(
+            full_html=False,
+            include_plotlyjs=False,
+            config={"displayModeBar": False, "responsive": True},
+            default_width="100%",
+        )
+    except Exception:
+        return ""
+    note = (
+        f"<p class='note'>{html.escape(str(caption))}</p>"
+        if caption
+        else ""
+    )
+    return f"<div class='chart'>{chart_html}</div>{note}"
+
+
+def _report_caption(text: str) -> str:
+    return f"<p class='note'>{html.escape(str(text))}</p>"
+
+
+def _report_note(title: str, lines: list[str]) -> str:
+    items = "".join(f"<li>{html.escape(str(line))}</li>" for line in lines)
+    return (
+        f"<div class='note-box'><b>{html.escape(title)}</b>"
+        f"<ul>{items}</ul></div>"
+    )
+
+
+def _report_sensitivity(frame: pd.DataFrame, index_label: str = "") -> str:
+    if frame is None or frame.empty:
+        return "<p class='meta'>민감도 분석 결과가 없습니다.</p>"
+    display = frame.copy()
+    for column in display.columns:
+        display[column] = display[column].map(
+            lambda value: fmt_price(value) if pd.notna(value) else "-"
+        )
+    display.insert(0, index_label or "구분", display.index)
+    return _report_table(display.reset_index(drop=True))
+
+
 def _report_document(
     title: str,
     subtitle: str,
@@ -196,6 +273,11 @@ def _report_document(
     body = "".join(
         f"<section><h2>{html.escape(name)}</h2>{content}</section>"
         for name, content in sections
+    )
+    plotly_script = (
+        f"<script>{get_plotlyjs()}</script>"
+        if "plotly-graph-div" in body
+        else ""
     )
     return f"""<!DOCTYPE html>
 <html lang="ko"><head><meta charset="utf-8">
@@ -214,8 +296,13 @@ table.rpt{{width:100%;border-collapse:collapse;font-size:12px;margin:8px 0 18px;
 table.rpt th{{background:#f3f4f6;border:1px solid #d1d5db;padding:6px 8px;text-align:left;}}
 table.rpt td{{border:1px solid #e5e7eb;padding:6px 8px;vertical-align:top;}}
 table.rpt tr:nth-child(even) td{{background:#fafafa;}}
-@media print{{body{{margin:0;max-width:none;padding:0;}} h2{{page-break-after:avoid;}} table.rpt{{page-break-inside:avoid;}}}}
-</style></head><body>
+.chart{{width:100%;margin:10px 0 4px;}}
+.note{{color:#4b5563;font-size:12px;line-height:1.55;margin:4px 0 14px;}}
+.note-box{{background:#f9fafb;border-left:3px solid #8b1e2d;padding:10px 14px;margin:10px 0 16px;font-size:12.5px;}}
+.note-box ul{{margin:6px 0 0 18px;padding:0;}}
+.note-box li{{margin:2px 0;}}
+@media print{{body{{margin:0;max-width:none;padding:0;}} h2{{page-break-after:avoid;}} table.rpt{{page-break-inside:avoid;}} .chart{{page-break-inside:avoid;}}}}
+</style>{plotly_script}</head><body>
 <h1>{html.escape(title)}</h1>
 <div class="meta">{html.escape(subtitle)} · 생성 {stamp}</div>
 {body}
@@ -232,7 +319,8 @@ def _render_report_ui(
     with st.expander("📄 결과 문서로 저장 (HTML)"):
         st.caption(
             "저장할 항목을 선택하세요. 기본값은 전체 선택입니다. "
-            "내려받은 HTML을 브라우저에서 열고 인쇄 → PDF 저장을 선택하면 PDF로도 보관할 수 있습니다."
+            "차트와 설명 주석이 함께 포함되며, 내려받은 HTML을 브라우저에서 열고 "
+            "인쇄 → PDF 저장을 선택하면 PDF로도 보관할 수 있습니다."
         )
         selected: list[dict[str, object]] = []
         columns = st.columns(3)
@@ -345,7 +433,7 @@ def render_scenario_chart(
         yaxis=dict(categoryorder="array", categoryarray=list(reversed(names))),
         showlegend=False,
     )
-    st.plotly_chart(figure, width="stretch", key=key)
+    _show_chart(figure, width="stretch", key=key)
 
 
 SECTOR_EBITDA_BANDS = [
@@ -1432,7 +1520,11 @@ def yoy(df: pd.DataFrame | None, column: str) -> float:
 # ---------------------------------------------------------------------------
 # UI components
 # ---------------------------------------------------------------------------
-def render_price_chart(prices: pd.DataFrame, height: int = 360) -> None:
+def render_price_chart(
+    prices: pd.DataFrame,
+    height: int = 360,
+    key: str | None = None,
+) -> None:
     if prices is None or prices.empty or "Close" not in prices.columns:
         st.info("주가 데이터를 불러오지 못했습니다.")
         return
@@ -1460,7 +1552,7 @@ def render_price_chart(prices: pd.DataFrame, height: int = 360) -> None:
         xaxis_title=None,
         showlegend=False,
     )
-    st.plotly_chart(figure, width="stretch")
+    _show_chart(figure, width="stretch", key=key)
 
 
 def _rsi(close: pd.Series, period: int = 14) -> pd.Series:
@@ -2122,6 +2214,8 @@ def _render_buy_zone(
 
 
 def render_chart_analysis(bundle: ds.StockBundle) -> None:
+    _chart_cache().clear()
+    _report_cache().clear()
     profile = bundle.profile
     _set_currency(profile.currency)
     st.title("📈 기술적 분석")
@@ -2309,7 +2403,7 @@ def render_chart_analysis(bundle: ds.StockBundle) -> None:
         yaxis_title=f"주가({'달러' if _usd() else '원'})",
         legend=dict(orientation="h", y=-0.18),
     )
-    st.plotly_chart(figure, width="stretch", key=f"ma_chart_{profile.code}")
+    _show_chart(figure, width="stretch", key=f"ma_chart_{profile.code}")
 
     st.subheader("추세선 · 지지·저항 구간")
     show_levels = st.checkbox(
@@ -2468,7 +2562,7 @@ def render_chart_analysis(bundle: ds.StockBundle) -> None:
             xaxis_rangeslider_visible=False,
             legend=dict(orientation="h", y=-0.16),
         )
-        st.plotly_chart(
+        _show_chart(
             level_figure, width="stretch", key=f"levels_chart_{profile.code}"
         )
 
@@ -2584,7 +2678,7 @@ def render_chart_analysis(bundle: ds.StockBundle) -> None:
             showlegend=False,
         )
         rsi_figure.update_yaxes(range=[0, 100], title="RSI")
-        st.plotly_chart(
+        _show_chart(
             rsi_figure, width="stretch", key=f"rsi_chart_{profile.code}"
         )
 
@@ -2639,7 +2733,7 @@ def render_chart_analysis(bundle: ds.StockBundle) -> None:
             legend=dict(orientation="h", y=-0.25, font=dict(size=8)),
         )
         band_figure.update_yaxes(title=f"주가({'달러' if _usd() else '원'})")
-        st.plotly_chart(
+        _show_chart(
             band_figure, width="stretch", key=f"band_chart_{profile.code}"
         )
 
@@ -3042,7 +3136,7 @@ def render_chart_analysis(bundle: ds.StockBundle) -> None:
         yaxis_title="거래량(주)",
         legend=dict(orientation="h", y=-0.2),
     )
-    st.plotly_chart(
+    _show_chart(
         volume_figure, width="stretch", key=f"volume_chart_{profile.code}"
     )
 
@@ -3071,7 +3165,7 @@ def render_chart_analysis(bundle: ds.StockBundle) -> None:
             yaxis_title="순매수(주)",
             legend=dict(orientation="h", y=-0.2),
         )
-        st.plotly_chart(
+        _show_chart(
             flow_figure, width="stretch", key=f"flow_chart_{profile.code}"
         )
 
@@ -3094,7 +3188,7 @@ def render_chart_analysis(bundle: ds.StockBundle) -> None:
             hovermode="x unified",
             showlegend=False,
         )
-        st.plotly_chart(
+        _show_chart(
             obv_figure, width="stretch", key=f"obv_chart_{profile.code}"
         )
     with mfi_column:
@@ -3129,7 +3223,7 @@ def render_chart_analysis(bundle: ds.StockBundle) -> None:
             showlegend=False,
         )
         mfi_figure.update_yaxes(range=[0, 100], title="MFI")
-        st.plotly_chart(
+        _show_chart(
             mfi_figure, width="stretch", key=f"mfi_chart_{profile.code}"
         )
 
@@ -3316,8 +3410,62 @@ MFI는 가격만 보는 RSI보다 거래량을 반영하지만, 급등락·블�
 """
         )
 
+    def _tech_buy_zone() -> str:
+        if buy_zone is None:
+            return (
+                "<p class='meta'>현재가 아래에서 지지 후보를 찾지 못했습니다. "
+                "조회 기간을 늘리거나 다른 종목으로 확인해 보세요.</p>"
+            )
+        position = str(buy_zone["position"])
+        score = float(buy_zone["score"])
+        distance_text = fmt_pct(float(buy_zone["distance"]), signed=True)
+        metrics = _report_metrics(
+            [
+                (
+                    "매수 참고 구간",
+                    f"{fmt_price(float(buy_zone['low']))} (하단) / "
+                    f"{fmt_price(float(buy_zone['high']))} (상단)",
+                ),
+                ("현재가 위치", position),
+                ("구간 중심 대비", distance_text),
+                ("매수 매력도", f"{score:.0f}/100"),
+                ("겹친 지지", f"{int(buy_zone['touches'])}개"),
+            ]
+        )
+        if position == "구간 위":
+            guidance = (
+                f"현재가가 참고 구간 중심보다 {distance_text} 높습니다. "
+                "조정 시 구간 접근 여부와 지지 반응을 확인하세요."
+            )
+        elif position == "구간 내":
+            guidance = (
+                "현재가가 참고 구간 안에 있습니다. 지지 여부와 거래량을 함께 확인하세요."
+            )
+        else:
+            guidance = (
+                f"현재가가 참고 구간 중심보다 {distance_text} 낮습니다. "
+                "지지선 이탈인지 속임수인지 확인이 필요합니다."
+            )
+        labels = ", ".join(str(label) for label in buy_zone["labels"])
+        note = _report_note(
+            "기술적 매수 구간 계산 기준",
+            [
+                "지지 구간, MA20·MA60·MA120, 볼린저 하단, 상승 추세선을 현재가 아래에서 모읍니다.",
+                "후보 간격이 ATR의 0.8배 이내로 겹치면 하나의 가격대로 합칩니다.",
+                "겹친 후보의 가중치 합이 가장 큰 구간을 사용합니다.",
+                "매수 매력도는 겹친 지지, RSI, 볼린저 %B, 이동평균 배열, 현재가 근접도를 합산합니다.",
+                "기술적 참고값이므로 실적·밸류에이션·거래량과 함께 확인하세요.",
+            ],
+        )
+        return (
+            metrics
+            + _report_caption(guidance)
+            + _report_caption(f"구성: {labels} · 겹친 지지 {int(buy_zone['touches'])}개")
+            + note
+        )
+
     def _tech_summary() -> str:
-        return _report_metrics(
+        metrics = _report_metrics(
             [
                 ("종가", fmt_price(last_close)),
                 ("이동평균 배열", alignment),
@@ -3345,6 +3493,11 @@ MFI는 가격만 보는 RSI보다 거래량을 반영하지만, 급등락·블�
                 ),
             ]
         )
+        note = _report_caption(
+            f"MA5·MA20 기준{cross_note}{mid_note} · RSI {rsi_label} · "
+            f"볼린저 {band_label}"
+        )
+        return metrics + note
 
     def _tech_ma() -> str:
         rows = [
@@ -3356,10 +3509,23 @@ MFI는 가격만 보는 RSI보다 거래량을 반영하지만, 급등락·블�
         ]
         rows.append({"지표": "이동평균 배열", "값": alignment})
         rows.append({"지표": "최근 크로스 (5·20)", "값": cross_label})
-        return _report_table(pd.DataFrame(rows))
+        chart = _report_chart(
+            _cached_chart(f"ma_chart_{profile.code}"),
+            "종가와 5·20·60·120일 이동평균선 · 점선은 최근 5·20 크로스 시점",
+        )
+        note = _report_note(
+            "이동평균선 해석",
+            [
+                "5일선은 단기, 20일선은 약 1개월, 60일선은 중기, 120일선은 장기 추세를 봅니다.",
+                "정배열(5>20>60>120)은 기간별 상승 추세가 일치하는 상태입니다.",
+                "역배열(5<20<60<120)은 기간별 하락 추세가 일치하는 상태입니다.",
+                "골든크로스는 단기선이 장기선을 위로 돌파, 데드크로스는 아래로 이탈한 상태입니다.",
+            ],
+        )
+        return _report_table(pd.DataFrame(rows)) + chart + note
 
     def _tech_oscillators() -> str:
-        return _report_table(
+        table = _report_table(
             pd.DataFrame(
                 [
                     {
@@ -3382,6 +3548,26 @@ MFI는 가격만 보는 RSI보다 거래량을 반영하지만, 급등락·블�
                 ]
             )
         )
+        charts = (
+            _report_chart(
+                _cached_chart(f"rsi_chart_{profile.code}"),
+                "RSI 70 이상은 과매수, 30 이하는 과매도 참고 구간입니다.",
+            )
+            + _report_chart(
+                _cached_chart(f"band_chart_{profile.code}"),
+                "볼린저 밴드 20일 ±2σ · %B가 100%에 가까우면 상단, 0%에 가까우면 하단입니다.",
+            )
+        )
+        note = _report_note(
+            "RSI · 볼린저 해석",
+            [
+                "RSI 70 이상은 단기 과열, 30 이하는 단기 과매도 참고 구간입니다.",
+                "추세가 강하면 RSI가 오래 과매수·과매도에 머물 수 있습니다.",
+                "볼린저 %B 100% 이상은 상단 밴드 이탈, 0% 이하는 하단 밴드 이탈입니다.",
+                "밴드 폭이 좁아지면 변동성 축소(스퀴즈), 넓어지면 변동성 확대입니다.",
+            ],
+        )
+        return table + charts + note
 
     def _tech_levels() -> str:
         data = _technical_level_data(prices, close, choice)
@@ -3426,40 +3612,132 @@ MFI는 가격만 보는 RSI보다 거래량을 반영하지만, 급등락·블�
                     "터치": f"{int(info['touches'])}회",
                 }
             )
-        return _report_table(pd.DataFrame(rows))
+        chart = _report_chart(
+            _cached_chart(f"levels_chart_{profile.code}"),
+            "캔들·지지/저항 구간·자동 추세선 · 조회 기간 "
+            f"{choice}",
+        )
+        note = _report_caption(
+            f"주요 변곡점 {len(data['pivot_highs'])}개 고점 · "
+            f"{len(data['pivot_lows'])}개 저점 기준 · "
+            f"ATR {fmt_price(float(data['atr_value']))}. "
+            "구간과 추세선은 자동 탐지한 참고용이며, 실제 매매에서는 "
+            "캔들 모양과 거래량을 함께 보세요."
+        )
+        return _report_table(pd.DataFrame(rows)) + chart + note
 
     def _tech_flow() -> str:
-        if flow is None or flow.empty:
-            return "<p class='meta'>수급 데이터가 없습니다. 미국 종목은 투자자별 수급을 제공하지 않습니다.</p>"
-        foreign_5 = float(flow["foreign"].tail(5).sum())
-        institution_5 = float(flow["institution"].tail(5).sum())
-        individual_5 = float(flow["individual"].tail(5).sum())
-        foreign_20 = float(flow["foreign"].tail(20).sum())
-        institution_20 = float(flow["institution"].tail(20).sum())
+        blocks: list[str] = []
         metrics = _report_metrics(
             [
-                ("외국인 5일", _fmt_shares(foreign_5)),
-                ("기관 5일", _fmt_shares(institution_5)),
-                ("개인 5일", _fmt_shares(individual_5)),
-                ("외국인 20일", _fmt_shares(foreign_20)),
-                ("기관 20일", _fmt_shares(institution_20)),
-                ("수급 시나리오", scenario_label),
+                (
+                    "거래량 배율",
+                    f"{volume_ratio:.2f}배 · {volume_label}"
+                    if pd.notna(volume_ratio)
+                    else "-",
+                ),
+                ("OBV 추세", obv_label),
+                (
+                    "MFI (14)",
+                    f"{mfi_last:.1f} · {mfi_label}" if pd.notna(mfi_last) else "-",
+                ),
             ]
         )
-        recent = flow.tail(10).copy()
-        recent.index = [pd.Timestamp(index).strftime("%Y-%m-%d") for index in recent.index]
-        display = pd.DataFrame(
-            {
-                "날짜": recent.index,
-                "외국인": recent["foreign"].map(_fmt_shares),
-                "기관": recent["institution"].map(_fmt_shares),
-                "개인": recent["individual"].map(_fmt_shares),
-                "외국인 보유율": recent["foreign_hold"].map(
-                    lambda value: f"{value:.2f}%" if pd.notna(value) else "-"
-                ),
-            }
+        blocks.append(metrics)
+        blocks.append(
+            _report_chart(
+                _cached_chart(f"volume_chart_{profile.code}"),
+                "거래량과 5·20·60일 거래량 이동평균 · 빨강은 상승일, 파랑은 하락일",
+            )
         )
-        return metrics + "<h3>최근 10거래일</h3>" + _report_table(display)
+
+        if flow is not None and not flow.empty:
+            foreign_5 = float(flow["foreign"].tail(5).sum())
+            institution_5 = float(flow["institution"].tail(5).sum())
+            individual_5 = float(flow["individual"].tail(5).sum())
+            foreign_20 = float(flow["foreign"].tail(20).sum())
+            institution_20 = float(flow["institution"].tail(20).sum())
+            holding_change = float("nan")
+            if "foreign_hold" in flow.columns and len(flow) >= 6:
+                holding_change = float(
+                    flow["foreign_hold"].iloc[-1] - flow["foreign_hold"].iloc[-6]
+                )
+            blocks.append(
+                _report_metrics(
+                    [
+                        ("외국인 5일", _fmt_shares(foreign_5)),
+                        ("기관 5일", _fmt_shares(institution_5)),
+                        ("개인 5일", _fmt_shares(individual_5)),
+                        ("외국인 20일", _fmt_shares(foreign_20)),
+                        ("기관 20일", _fmt_shares(institution_20)),
+                        ("수급 시나리오", scenario_label),
+                    ]
+                )
+            )
+            blocks.append(
+                _report_chart(
+                    _cached_chart(f"flow_chart_{profile.code}"),
+                    "투자자별 순매수 (최근 40거래일)",
+                )
+            )
+            blocks.append(
+                _report_note(
+                    f"수급 시나리오 · {scenario_label}",
+                    [
+                        f"판단 근거: {scenario_reason}",
+                        "수급 시나리오는 우선순위 조건을 판정해 현재 상태 1개만 표시합니다.",
+                        "하루치 수급은 이벤트성 매매로 왜곡될 수 있으므로 5일·20일 누적과 함께 보세요.",
+                    ],
+                )
+            )
+            recent = flow.tail(10).copy()
+            recent.index = [
+                pd.Timestamp(index).strftime("%Y-%m-%d") for index in recent.index
+            ]
+            display = pd.DataFrame(
+                {
+                    "날짜": recent.index,
+                    "외국인": recent["foreign"].map(_fmt_shares),
+                    "기관": recent["institution"].map(_fmt_shares),
+                    "개인": recent["individual"].map(_fmt_shares),
+                    "외국인 보유율": recent["foreign_hold"].map(
+                        lambda value: f"{value:.2f}%" if pd.notna(value) else "-"
+                    ),
+                }
+            )
+            blocks.append("<h3>최근 10거래일</h3>" + _report_table(display))
+        else:
+            blocks.append(
+                _report_caption(
+                    "미국 종목은 투자자별 수급 데이터를 제공하지 않아 "
+                    "거래량·OBV·MFI만 표시합니다."
+                )
+            )
+
+        blocks.append(
+            _report_note(
+                "거래량 · OBV · MFI 해석",
+                [
+                    "거래량 배율 = 당일 거래량 ÷ 20일 평균 거래량입니다.",
+                    "2배 이상은 급증, 1.5~2배는 증가, 0.5~1.5배는 보통, 0.5배 이하는 감소입니다.",
+                    "OBV는 상승일 거래량을 더하고 하락일 거래량을 빼서 누적한 값입니다.",
+                    "MFI는 거래량을 반영한 RSI로, 80 이상은 과매수, 20 이하는 과매도 참고 구간입니다.",
+                ],
+            )
+        )
+        blocks.append(
+            _report_chart(
+                _cached_chart(f"obv_chart_{profile.code}"),
+                "OBV (최근 120거래일)",
+            )
+        )
+        blocks.append(
+            _report_chart(
+                _cached_chart(f"mfi_chart_{profile.code}"),
+                "MFI 14 (최근 120거래일) · 80/20 기준선",
+            )
+        )
+        return "".join(blocks)
 
     def _tech_indicator_table() -> str:
         rows = [
@@ -3495,7 +3773,16 @@ MFI는 가격만 보는 RSI보다 거래량을 반영하지만, 급등락·블�
                 else "-",
             },
         ]
-        return _report_table(pd.DataFrame(rows))
+        note = _report_note(
+            "지표 요약 해석",
+            [
+                "이동평균 배열과 최근 크로스로 추세 방향을 먼저 확인합니다.",
+                "RSI·볼린저 %B로 단기 과열·과매도와 변동성 위치를 봅니다.",
+                "거래량 배율·OBV·MFI로 가격 움직임의 신뢰도를 보조 판단합니다.",
+                "기술적 지표는 과거 가격 기반 참고 자료이며 투자 판단과 책임은 사용자에게 있습니다.",
+            ],
+        )
+        return _report_table(pd.DataFrame(rows)) + note
 
     _render_report_ui(
         f"technical_{profile.code}",
@@ -3503,6 +3790,11 @@ MFI는 가격만 보는 RSI보다 거래량을 반영하지만, 급등락·블�
         f"{profile.market} · 현재가 {fmt_price(profile.price)}",
         [
             {"key": "summary", "label": "요약 카드", "builder": _tech_summary},
+            {
+                "key": "buy_zone",
+                "label": "매수 참고 구간",
+                "builder": _tech_buy_zone,
+            },
             {"key": "ma", "label": "이동평균선", "builder": _tech_ma},
             {
                 "key": "oscillators",
@@ -3631,7 +3923,7 @@ def render_valuation_history(bundle: ds.StockBundle, years: int = 5) -> None:
                 figure.update_yaxes(type="log")
             else:
                 figure.update_yaxes(range=[0, _valuation_axis_upper(series)])
-            st.plotly_chart(
+            _show_chart(
                 figure,
                 width="stretch",
                 key=f"{key.lower()}_history_{bundle.profile.code}",
@@ -3700,7 +3992,7 @@ def render_valuation_bands(bundle: ds.StockBundle, years: int = 5) -> None:
                 yaxis_title=f"{metric} 밴드(주가)",
                 legend=dict(orientation="h", y=-0.22, font=dict(size=9)),
             )
-            st.plotly_chart(
+            _show_chart(
                 figure,
                 width="stretch",
                 key=f"{metric.lower()}_band_{bundle.profile.code}",
@@ -4012,6 +4304,14 @@ def render_buffett_indicator(region: str) -> None:
         if pd.notna(recent_average)
         else "장기 평균 데이터 없음"
     )
+    _report_cache()["buffett"] = {
+        "market_cap": market_cap,
+        "gdp": gdp,
+        "gdp_year": gdp_year,
+        "ratio": ratio,
+        "recent_average": recent_average,
+        "market_label": market_label,
+    }
 
     st.subheader("시장 전체 밸류에이션 — 버핏 지수")
     columns = st.columns(3)
@@ -4099,7 +4399,7 @@ def render_buffett_indicator(region: str) -> None:
         )
         figure.update_xaxes(dtick=5, tickformat="d")
         figure.update_yaxes(ticksuffix="%")
-        st.plotly_chart(
+        _show_chart(
             figure,
             width="stretch",
             config={"displayModeBar": False},
@@ -4113,6 +4413,8 @@ def render_buffett_indicator(region: str) -> None:
 
 
 def render_dashboard(bundle: ds.StockBundle) -> None:
+    _chart_cache().clear()
+    _report_cache().clear()
     profile = bundle.profile
     _set_currency(profile.currency)
     defaults = compute_defaults(bundle)
@@ -4211,7 +4513,7 @@ def render_dashboard(bundle: ds.StockBundle) -> None:
     render_buffett_indicator(profile.market)
     st.divider()
     st.subheader("주가 추이")
-    render_price_chart(prices)
+    render_price_chart(prices, key=f"price_chart_{profile.code}")
 
     st.divider()
     st.subheader("투자 지표")
@@ -4570,7 +4872,61 @@ def render_dashboard(bundle: ds.StockBundle) -> None:
             ),
             ("발행주식수", f"{profile.shares / 1e6:,.1f}백만주" if pd.notna(profile.shares) else "-"),
         ]
-        return _report_metrics(items)
+        note = _report_caption(
+            f"주가 기준일: {price_date} · PER/PBR은 최근 EPS/BPS 기준으로 재계산"
+        )
+        return _report_metrics(items) + note
+
+    def _dashboard_price_chart() -> str:
+        period = str(st.session_state.get("price_range", "3년"))
+        return _report_chart(
+            _cached_chart(f"price_chart_{profile.code}"),
+            f"주가 추이 · 조회 기간 {period} · 일별 종가 기준",
+        ) or "<p class='meta'>주가 차트가 없습니다.</p>"
+
+    def _dashboard_buffett() -> str:
+        data = _report_cache().get("buffett") or {}
+        if not data:
+            return "<p class='meta'>버핏 지수 데이터를 불러오지 못했습니다.</p>"
+        ratio = float(data.get("ratio", float("nan")))
+        recent_average = float(data.get("recent_average", float("nan")))
+        metrics = _report_metrics(
+            [
+                (
+                    "시장 시가총액",
+                    fmt_market_cap(float(data.get("market_cap", float("nan")))),
+                ),
+                (
+                    f"명목 GDP ({data.get('gdp_year')})"
+                    if data.get("gdp_year")
+                    else "명목 GDP",
+                    fmt_market_cap(float(data.get("gdp", float("nan")))),
+                ),
+                (
+                    "버핏 지수",
+                    f"{ratio * 100:,.1f}%" if pd.notna(ratio) else "-",
+                ),
+                (
+                    "최근 10년 평균",
+                    f"{recent_average:.1f}%" if pd.notna(recent_average) else "-",
+                ),
+            ]
+        )
+        chart = _report_chart(
+            _cached_chart(
+                "buffett_history_US"
+                if str(profile.market).upper() == "US"
+                else "buffett_history_KR"
+            ),
+            "World Bank 연간 시계열 · 주황 다이아몬드는 현재 앱 산식",
+        )
+        note = _report_caption(
+            f"{data.get('market_label', '')} 시가총액 ÷ 명목 GDP. "
+            "100%를 넘으면 시장 규모가 GDP보다 큽니다. "
+            "국가별 이익 구조·금리·상장 구조에 따라 적정 수준이 달라 "
+            "절대 기준으로 쓰지 마세요."
+        )
+        return metrics + chart + note
 
     def _dashboard_pegr() -> str:
         items = [
@@ -4586,13 +4942,31 @@ def render_dashboard(bundle: ds.StockBundle) -> None:
                 fmt_multiple(getattr(bundle, "industry_pbr", float("nan"))),
             ),
         ]
-        return _report_metrics(items)
+        note = _report_caption(pegr_note)
+        color_note = _report_caption(
+            "색상 기준: 파랑 = 1 미만 · 검정 = 1 부근 · 빨강 = 1 초과"
+        )
+        reference_text = (
+            "피어 상대가치 참고: " + " · ".join(references)
+            if references
+            else ""
+        )
+        reference_note = (
+            _report_caption(reference_text) if reference_text else ""
+        )
+        return _report_metrics(items) + note + color_note + reference_note
 
     def _dashboard_history() -> str:
         history = ds.build_valuation_history(bundle, years=5)
         if history is None or history.empty:
             return "<p class='meta'>밸류에이션 이력이 없습니다.</p>"
-        blocks = []
+        blocks = [
+            _report_caption(
+                "PER = 주가 ÷ 최근 4개 분기 EPS, PBR = 주가 ÷ 최근 분기 BPS, "
+                "P/S = 주가 ÷ 주당 매출입니다. 실적 발표 시점(연간 90일, 분기 45일 후)에 "
+                "계단식으로 반영합니다."
+            )
+        ]
         for metric, label in (("PER", "PER"), ("PBR", "PBR"), ("PS", "P/S")):
             if metric not in history.columns:
                 continue
@@ -4610,10 +4984,24 @@ def render_dashboard(bundle: ds.StockBundle) -> None:
                     ]
                 )
             )
+            chart_key = f"{metric.lower()}_history_{profile.code}"
+            blocks.append(
+                _report_chart(
+                    _cached_chart(chart_key),
+                    f"현재 {series.iloc[-1]:.2f}배 · 5년 평균 {series.mean():.2f}배 · "
+                    f"최고 {series.max():.2f}배 · 최저 {series.min():.2f}배",
+                )
+            )
         return "".join(blocks) or "<p class='meta'>이력이 없습니다.</p>"
 
     def _dashboard_bands() -> str:
-        blocks = []
+        blocks = [
+            _report_caption(
+                "한국 종목은 네이버(에프앤가이드) 밴드차트를 그대로 사용하고, "
+                "미국 종목은 과거 배수의 10·30·70·90% 구간에 컨센서스 EPS·BPS를 "
+                "적용해 계산합니다. 점선 이후는 컨센서스 기반 예상 구간입니다."
+            )
+        ]
         for metric in ("PER", "PBR"):
             frame = ds.build_valuation_bands(bundle, metric, 5)
             if frame is None or frame.empty:
@@ -4632,9 +5020,14 @@ def render_dashboard(bundle: ds.StockBundle) -> None:
             current = bundle.metrics.get(
                 "per" if metric == "PER" else "pbr", float("nan")
             )
+            source = frame.attrs.get("source") or "자체 계산"
             blocks.append(
                 f"<h3>{metric}</h3>"
                 + _report_metrics([("현재 배수", fmt_multiple(current))])
+                + _report_chart(
+                    _cached_chart(f"{metric.lower()}_band_{profile.code}"),
+                    f"{' · '.join(labels)} · 밴드 {source}",
+                )
                 + _report_table(pd.DataFrame(rows))
             )
         return "".join(blocks) or "<p class='meta'>밴드 데이터가 없습니다.</p>"
@@ -4650,17 +5043,68 @@ def render_dashboard(bundle: ds.StockBundle) -> None:
             ("EBITDA", "EBITDA"),
             ("FreeCashFlow", "잉여현금흐름"),
         ]
-        display = pd.DataFrame(
-            {"연도": [pd.Timestamp(index).strftime("%Y") for index in annual.tail(5).index]}
-        )
         tail = annual.tail(5)
+        display = pd.DataFrame(
+            {
+                "연도": [
+                    pd.Timestamp(index).strftime("%Y") for index in tail.index
+                ]
+            }
+        )
+        # Build each column as a list: assigning a Series with a DatetimeIndex
+        # into a RangeIndex frame silently produced NaN cells.
         for field, label in fields:
-            display[label] = (
-                tail[field].map(fmt_eok)
-                if field in tail.columns
-                else "-"
+            if field == "EBITDA":
+                ebitda_values: list[str] = []
+                for index in tail.index:
+                    value = (
+                        tail.at[index, "EBITDA"]
+                        if "EBITDA" in tail.columns
+                        else float("nan")
+                    )
+                    if pd.isna(value):
+                        operating = (
+                            tail.at[index, "OperatingIncome"]
+                            if "OperatingIncome" in tail.columns
+                            else float("nan")
+                        )
+                        depreciation = (
+                            tail.at[index, "ReconciledDepreciation"]
+                            if "ReconciledDepreciation" in tail.columns
+                            else float("nan")
+                        )
+                        if pd.notna(operating) and pd.notna(depreciation):
+                            value = operating + depreciation
+                    ebitda_values.append(fmt_eok(value))
+                display[label] = ebitda_values
+            elif field in tail.columns:
+                display[label] = [fmt_eok(value) for value in tail[field]]
+            else:
+                display[label] = ["-"] * len(tail)
+        latest_items: list[tuple[str, str]] = []
+        for field, label in fields:
+            value = _latest(annual, field)
+            if label == "EBITDA" and pd.isna(value):
+                value = defaults["ebitda"]
+            change = yoy(annual, field)
+            latest_items.append(
+                (
+                    label,
+                    f"{fmt_eok(value)}"
+                    + (
+                        f" ({fmt_pct(change, signed=True)})"
+                        if pd.notna(change)
+                        else ""
+                    ),
+                )
             )
-        return _report_table(display)
+        unit = "달러" if _usd() else "억원"
+        note = _report_caption(
+            f"상단 카드는 최신 사업연도 값과 전년 대비 증감률입니다. "
+            f"아래 표는 최근 {len(tail)}개 사업연도 · 단위: {unit} · "
+            "출처: Yahoo Finance 상세 재무제표"
+        )
+        return _report_metrics(latest_items) + _report_table(display) + note
 
     def _dashboard_consensus() -> str:
         years = defaults.get("consensus_years", {}) or {}
@@ -4679,7 +5123,11 @@ def render_dashboard(bundle: ds.StockBundle) -> None:
                     "출처": data.get("source", ""),
                 }
             )
-        return _report_table(pd.DataFrame(rows))
+        note = _report_caption(
+            "(E)는 컨센서스 추정치입니다. 재무 항목은 억원, "
+            "EPS/BPS는 원, 비율은 %입니다."
+        )
+        return _report_table(pd.DataFrame(rows)) + note
 
     def _dashboard_default_valuation() -> str:
         rows = []
@@ -4718,8 +5166,16 @@ def render_dashboard(bundle: ds.StockBundle) -> None:
             pass
         if not rows:
             return "<p class='meta'>기본 가정 밸류에이션을 계산할 수 없습니다.</p>"
-        return _report_table(
-            pd.DataFrame(rows, columns=["모델", "적정주가", "상승여력"])
+        note = _report_caption(
+            "최근 재무제표와 컨센서스 기반 기본 가정입니다. "
+            "세부 조정은 '밸류에이션' 페이지에서 할 수 있습니다. "
+            f"DCF: {dcf_note} · RIM: {rim_note} · EV/EBITDA: {ev_note}"
+        )
+        return (
+            _report_table(
+                pd.DataFrame(rows, columns=["모델", "적정주가", "상승여력"])
+            )
+            + note
         )
 
     _render_report_ui(
@@ -4728,6 +5184,12 @@ def render_dashboard(bundle: ds.StockBundle) -> None:
         f"{profile.market} · 현재가 {fmt_price(profile.price)}",
         [
             {"key": "metrics", "label": "핵심 지표", "builder": _dashboard_metrics},
+            {
+                "key": "price_chart",
+                "label": "주가 추이",
+                "builder": _dashboard_price_chart,
+            },
+            {"key": "buffett", "label": "버핏 지수", "builder": _dashboard_buffett},
             {"key": "pegr", "label": "PEGR·업종 배수", "builder": _dashboard_pegr},
             {
                 "key": "history",
@@ -4974,6 +5436,8 @@ def render_financials(bundle: ds.StockBundle) -> None:
 
 
 def render_valuation(bundle: ds.StockBundle) -> None:
+    _chart_cache().clear()
+    _report_cache().clear()
     profile = bundle.profile
     _set_currency(profile.currency)
     defaults = compute_defaults(bundle)
@@ -6375,7 +6839,7 @@ def render_valuation(bundle: ds.StockBundle) -> None:
                     ),
                     showlegend=False,
                 )
-                st.plotly_chart(
+                _show_chart(
                     figure,
                     width="stretch",
                     key=f"dcf_scenario_chart_{code}",
@@ -7063,7 +7527,11 @@ def render_valuation(bundle: ds.StockBundle) -> None:
                     yaxis_title=f"적정주가({'달러' if _usd() else '원'})",
                     showlegend=False,
                 )
-                st.plotly_chart(figure, width="stretch")
+                _show_chart(
+                    figure,
+                    width="stretch",
+                    key=f"summary_chart_{profile.code}",
+                )
 
             model_bases: list[str] = []
             if pd.notna(defaults.get("consensus_revenue", float("nan"))):
@@ -7148,12 +7616,42 @@ def render_valuation(bundle: ds.StockBundle) -> None:
             ],
             columns=["항목", "값"],
         )
+        sensitivity_html = ""
+        try:
+            wacc_values = [
+                dcf_inputs.wacc + step for step in np.arange(-0.02, 0.0201, 0.005)
+            ]
+            growth_values = [
+                dcf_inputs.terminal_growth + step
+                for step in np.arange(-0.01, 0.0101, 0.005)
+            ]
+            sensitivity = val.dcf_sensitivity(
+                dcf_inputs, wacc_values, growth_values
+            )
+            sensitivity.columns = [
+                f"{value * 100:.2f}%" for value in sensitivity.columns
+            ]
+            sensitivity.index = [
+                f"{value * 100:.2f}%" for value in sensitivity.index
+            ]
+            sensitivity_html = (
+                "<h3>민감도 분석 (적정주가)</h3>"
+                + _report_sensitivity(sensitivity, "WACC / 영구성장률")
+            )
+        except Exception:
+            sensitivity_html = ""
+        note = _report_caption(
+            "FCFF = NOPAT + 감가상각비 - 설비투자 - 순운전자본 증가. "
+            "민감도 표의 행은 WACC, 열은 영구성장률입니다."
+        )
         return (
-            metrics
+            note
+            + metrics
             + "<h3>주요 가정</h3>"
             + _report_table(assumptions)
             + "<h3>예측 재무제표</h3>"
             + _report_table(_report_projection(dcf_result.projection))
+            + sensitivity_html
         )
 
     def _report_rim() -> str:
@@ -7190,12 +7688,44 @@ def render_valuation(bundle: ds.StockBundle) -> None:
             ],
             columns=["항목", "값"],
         )
+        sensitivity_html = ""
+        try:
+            ke_values = [
+                rim_inputs.cost_of_equity + step
+                for step in np.arange(-0.02, 0.0201, 0.005)
+            ]
+            growth_values = [
+                rim_inputs.terminal_growth + step
+                for step in np.arange(-0.01, 0.0101, 0.005)
+            ]
+            sensitivity = val.rim_sensitivity(
+                rim_inputs, ke_values, growth_values
+            )
+            sensitivity.columns = [
+                f"{value * 100:.2f}%" for value in sensitivity.columns
+            ]
+            sensitivity.index = [
+                f"{value * 100:.2f}%" for value in sensitivity.index
+            ]
+            sensitivity_html = (
+                "<h3>민감도 분석 (적정주가)</h3>"
+                + _report_sensitivity(sensitivity, "Ke / 영구성장률")
+            )
+        except Exception:
+            sensitivity_html = ""
+        note = _report_caption(
+            "적정주가 = 기초 BPS + PV(잔여이익) + PV(계속가치), "
+            "잔여이익 = (ROE - Ke) × 기초 BPS. "
+            "민감도 표의 행은 자기자본비용(Ke), 열은 영구성장률입니다."
+        )
         return (
-            metrics
+            note
+            + metrics
             + "<h3>주요 가정</h3>"
             + _report_table(assumptions)
             + "<h3>예측 재무제표</h3>"
             + _report_table(_report_projection(rim_result.projection))
+            + sensitivity_html
         )
 
     def _report_ev() -> str:
@@ -7224,10 +7754,62 @@ def render_valuation(bundle: ds.StockBundle) -> None:
             ],
             columns=["항목", "값"],
         )
-        return metrics + "<h3>주요 가정</h3>" + _report_table(assumptions)
+        sensitivity_html = ""
+        try:
+            multiple_values = [
+                ev_inputs.multiple + step
+                for step in np.arange(-2.0, 2.01, 0.5)
+            ]
+            multiple_values = [value for value in multiple_values if value > 0]
+            ebitda_values = [
+                ev_inputs.ebitda * factor
+                for factor in (0.8, 0.9, 1.0, 1.1, 1.2)
+            ]
+            sensitivity = val.ev_ebitda_sensitivity(
+                ev_inputs, multiple_values, ebitda_values
+            )
+            if _usd():
+                sensitivity.columns = [
+                    f"${value / 1e6:,.1f}M" for value in sensitivity.columns
+                ]
+            else:
+                sensitivity.columns = [
+                    f"{value / 1e8:,.1f}억" for value in sensitivity.columns
+                ]
+            sensitivity.index = [
+                f"{value:.1f}배" for value in sensitivity.index
+            ]
+            sensitivity_html = (
+                "<h3>민감도 분석 (적정주가)</h3>"
+                + _report_sensitivity(sensitivity, "목표배수 / EBITDA")
+            )
+        except Exception:
+            sensitivity_html = ""
+        note = _report_caption(
+            "적정주가 = (EBITDA × 목표배수 - 순차입금) ÷ 발행주식수. "
+            "민감도 표의 행은 목표배수, 열은 EBITDA 수준입니다."
+        )
+        return (
+            note
+            + metrics
+            + "<h3>주요 가정</h3>"
+            + _report_table(assumptions)
+            + sensitivity_html
+        )
 
     def _report_scenarios() -> str:
-        blocks: list[str] = []
+        blocks: list[str] = [
+            _report_caption(
+                "DCF·RIM·EV/EBITDA를 각각 Bear/Base/Bull로 계산합니다. "
+                "Base는 각 모델 탭의 현재 입력값을 사용하며, "
+                "확률은 주관적 입력이고 확률가중 값은 참고용입니다."
+            )
+        ]
+        chart_keys = {
+            "DCF": f"dcf_scenario_chart_{profile.code}",
+            "RIM": f"rim_scenario_chart_{profile.code}",
+            "EV/EBITDA": f"ev_scenario_chart_{profile.code}",
+        }
         for model_name, items in (
             ("DCF", dcf_scenario_results),
             ("RIM", rim_scenario_results),
@@ -7258,6 +7840,10 @@ def render_valuation(bundle: ds.StockBundle) -> None:
             blocks.append(
                 f"<h3>{model_name}</h3>"
                 + _report_table(pd.DataFrame(table_rows))
+                + _report_chart(
+                    _cached_chart(chart_keys[model_name]),
+                    f"{model_name} Bear/Base/Bull 적정주가 · 점선은 현재가",
+                )
             )
         return "".join(blocks) or "<p class='meta'>시나리오 결과가 없습니다.</p>"
 
@@ -7287,7 +7873,15 @@ def render_valuation(bundle: ds.StockBundle) -> None:
                     ("현재가", fmt_price(profile.price)),
                 ]
             )
-        return extra + _report_table(display)
+        chart = _report_chart(
+            _cached_chart(f"summary_chart_{profile.code}"),
+            "모델별 적정주가 · 빨간 점선은 현재가",
+        )
+        note = _report_caption(
+            "평균은 각 모델의 가정에 따라 달라지며, 특히 EV/EBITDA 목표 배수의 "
+            "영향을 크게 받습니다."
+        )
+        return extra + _report_table(display) + chart + note
 
     _render_report_ui(
         f"valuation_{profile.code}",
