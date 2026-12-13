@@ -2011,12 +2011,7 @@ def render_chart_analysis(bundle: ds.StockBundle) -> None:
         metric_color_style(f"ma_align_{profile.code}", align_color)
         + metric_color_style(f"ma_cross_{profile.code}", cross_color)
         + metric_color_style(f"rsi_value_{profile.code}", rsi_color)
-        + metric_color_style(f"band_value_{profile.code}", band_color)
-        + (
-            f"<style>.st-key-rsi_value_{profile.code} [data-testid='stMetricValue'], "
-            f".st-key-band_value_{profile.code} [data-testid='stMetricValue'] "
-            "{ font-size: 1.3rem; line-height: 1.25; }</style>"
-        ),
+        + metric_color_style(f"band_value_{profile.code}", band_color),
         unsafe_allow_html=True,
     )
     cards = st.columns(5)
@@ -2043,7 +2038,7 @@ def render_chart_analysis(bundle: ds.StockBundle) -> None:
         with st.container(key=f"band_value_{profile.code}"):
             st.metric(
                 "볼린저 위치",
-                f"{pct_b_last * 100:.0f}% · {band_label}"
+                f"{pct_b_last * 100:.0f}%  \n{band_label}"
                 if pd.notna(pct_b_last)
                 else "-",
                 border=True,
@@ -3334,11 +3329,27 @@ def render_dashboard(bundle: ds.StockBundle) -> None:
             value=base_bps,
             step=0.1 if _usd() else 100.0,
             key=f"normalized_bps_{profile.code}",
+            help="일회성 이익·손실이나 자본 변동을 제거한 '정상 상태'의 주당순자산입니다.",
         )
+        st.caption(
+            "정상화 BPS는 일회성 이익·손실, 유상증자·자사주 매입 등으로 왜곡된 "
+            "주당순자산을 정상 상태로 조정한 값입니다. 현재 BPS가 실제 수익창출력과 "
+            "다르다고 판단될 때 직접 입력하세요."
+        )
+        if pd.notna(bps) and bps > 0:
+            st.caption(
+                f"현재 BPS {fmt_price(bps)} → 정상화 BPS {fmt_price(normalized_bps)}"
+            )
         if normalized_bps > 0 and pd.notna(profile.price):
             st.metric(
                 "정상화 PBR",
                 fmt_multiple(profile.price / normalized_bps),
+                help="현재가를 정상화 BPS로 나눈 PBR입니다. 1배 미만이면 정상화 자본 대비 저평가로 참고합니다.",
+            )
+            st.caption(
+                "정상화 PBR = 현재가 ÷ 정상화 BPS. 1배 미만은 정상화 자본 대비 "
+                "저평가, 1배 초과는 프리미엄으로 해석합니다. 업종·ROE·성장률과 "
+                "함께 비교하세요."
             )
 
     st.divider()
@@ -7894,6 +7905,8 @@ def render_screener() -> None:
 def load_company_overview(region: str, reuters_code: str) -> dict:
     if region == "US" and reuters_code:
         return ds.fetch_naver_us_overview(reuters_code)
+    if region == "KR" and reuters_code:
+        return ds.fetch_naver_kr_overview(reuters_code)
     return {}
 
 
@@ -7967,6 +7980,47 @@ def render_company_overview(bundle: ds.StockBundle) -> None:
         st.write(summary)
     elif region == "US":
         st.caption("기업 개요 설명이 제공되지 않습니다.")
+
+    if region == "KR":
+        info = (overview or {}).get("info") or {}
+        info_rows = [
+            {"항목": label, "내용": info.get(label, "")}
+            for label in (
+                "본사주소",
+                "대표이사",
+                "설립일",
+                "홈페이지",
+                "대표전화",
+                "종업원수",
+                "계열",
+            )
+            if info.get(label)
+        ]
+        if info_rows:
+            st.markdown("**기업 정보**")
+            st.dataframe(
+                pd.DataFrame(info_rows),
+                hide_index=True,
+                width="stretch",
+            )
+        products = (overview or {}).get("products") or []
+        if products:
+            st.markdown("**주요 제품 매출구성**")
+            product_table = pd.DataFrame(products).rename(
+                columns={"비중": "비중(%)"}
+            )
+            st.dataframe(
+                product_table, hide_index=True, width="stretch"
+            )
+        issues = (overview or {}).get("issues") or []
+        if issues:
+            st.markdown("**최근 이슈**")
+            for issue in issues[:5]:
+                st.markdown(
+                    f"- **{issue.get('날짜', '')}** {issue.get('내용', '')}"
+                )
+        if not overview:
+            st.caption("기업 개요 정보를 불러오지 못했습니다.")
 
     st.divider()
     st.subheader("애널리스트 컨센서스")
@@ -8050,7 +8104,10 @@ def render_company_overview(bundle: ds.StockBundle) -> None:
             f"{reuters_code}/finance/overview"
         )
     else:
-        naver_url = f"https://finance.naver.com/item/main.naver?code={profile.code}"
+        naver_url = (
+            "https://stock.naver.com/domestic/stock/"
+            f"{profile.code}/info/overview"
+        )
     st.link_button("네이버 증권에서 원문 보기", naver_url, width="stretch")
 
 

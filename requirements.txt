@@ -4,3 +4,4 @@ numpy==2.4.6
 plotly==7.1.0
 finance-datareader==0.9.202
 requests==2.34.2
+beautifulsoup4==4.15.0

@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 import FinanceDataReader as fdr
 import pandas as pd
 import requests
+from bs4 import BeautifulSoup
 
 NAVER_API = "https://m.stock.naver.com/api/stock"
 NAVER_US_API = "https://api.stock.naver.com/stock"
@@ -1013,6 +1014,82 @@ def fetch_naver_us_financials(
 ) -> dict[str, float]:
     """Latest Naver worldstock financial snapshot, used only to fill Yahoo gaps."""
     return fetch_naver_us_data(reuters_code, period)[0]
+
+
+@lru_cache(maxsize=64)
+def _fnguide_overview_html(code: str) -> str:
+    try:
+        response = requests.get(
+            "https://navercomp.wisereport.co.kr/v3/company/c1020001.aspx",
+            params={"cmp_cd": code, "theme": "light", "cn": ""},
+            headers={
+                **HEADERS,
+                "Referer": "https://stock.naver.com/",
+            },
+            timeout=TIMEOUT,
+        )
+        response.raise_for_status()
+        return response.text
+    except Exception:
+        return ""
+
+
+def fetch_naver_kr_overview(code: str) -> dict:
+    """Company profile from the FnGuide overview page used by Naver."""
+    html = _fnguide_overview_html(str(code))
+    if not html:
+        return {}
+    soup = BeautifulSoup(html, "html.parser")
+
+    def clean(text: str) -> str:
+        return re.sub(r"\s+", " ", str(text).replace("\xa0", " ")).strip()
+
+    info: dict[str, str] = {}
+    table = soup.find("table", id="cTB201")
+    if table is not None:
+        for row in table.find_all("tr"):
+            cells = [
+                clean(cell.get_text(" ", strip=True))
+                for cell in row.find_all(["th", "td"])
+            ]
+            for index in range(0, len(cells) - 1, 2):
+                key, value = cells[index], cells[index + 1]
+                if key and value and key != "항목":
+                    info[key] = value
+
+    products: list[dict[str, object]] = []
+    table = soup.find("table", id="cTB203")
+    if table is not None:
+        for row in table.find_all("tr")[1:]:
+            cells = [
+                clean(cell.get_text(" ", strip=True))
+                for cell in row.find_all(["th", "td"])
+            ]
+            if len(cells) < 2 or not cells[0]:
+                continue
+            try:
+                share = float(cells[1].replace(",", ""))
+            except (TypeError, ValueError):
+                continue
+            products.append({"제품": cells[0], "비중": share})
+
+    issues: list[dict[str, str]] = []
+    table = soup.find("table", id="cTB202")
+    if table is not None:
+        for row in table.find_all("tr")[1:]:
+            cells = [
+                clean(cell.get_text(" ", strip=True))
+                for cell in row.find_all(["th", "td"])
+            ]
+            if len(cells) >= 2 and cells[0]:
+                issues.append({"날짜": cells[0], "내용": cells[1]})
+
+    return {
+        "info": info,
+        "products": products,
+        "issues": issues,
+        "source": "FnGuide",
+    }
 
 
 def fetch_naver_us_overview(reuters_code: str) -> dict:
