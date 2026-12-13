@@ -1446,6 +1446,23 @@ def _fmt_shares(value: float) -> str:
     return f"{value:+,.0f}주"
 
 
+def _net_buy_streak(series: pd.Series) -> int:
+    values = pd.to_numeric(series, errors="coerce").dropna()
+    if values.empty:
+        return 0
+    last = float(values.iloc[-1])
+    if last == 0:
+        return 0
+    sign = 1 if last > 0 else -1
+    count = 0
+    for value in reversed(values.tolist()):
+        if (value > 0 and sign > 0) or (value < 0 and sign < 0):
+            count += 1
+        else:
+            break
+    return sign * count
+
+
 def _last_cross(
     fast: pd.Series, slow: pd.Series
 ) -> tuple[pd.Timestamp | None, pd.Timestamp | None]:
@@ -2674,6 +2691,115 @@ def render_chart_analysis(bundle: ds.StockBundle) -> None:
                 else ""
             )
         )
+        combined_5 = foreign_5 + institution_5
+        combined_20 = foreign_20 + institution_20
+        individual_5 = float(flow["individual"].tail(5).sum())
+        foreign_streak = _net_buy_streak(flow["foreign"])
+        if foreign_5 > 0 and institution_5 > 0:
+            combo_label, combo_color = "동반 순매수", "#15803D"
+        elif foreign_5 < 0 and institution_5 < 0:
+            combo_label, combo_color = "동반 순매도", "#DC2626"
+        elif foreign_5 > 0:
+            combo_label, combo_color = "외국인 순매수", "#16A34A"
+        elif institution_5 > 0:
+            combo_label, combo_color = "기관 순매수", "#B45309"
+        else:
+            combo_label, combo_color = "혼조", "#6B7280"
+
+        if foreign_streak > 0:
+            streak_label = f"{foreign_streak}일 순매수"
+            streak_color = "#15803D"
+        elif foreign_streak < 0:
+            streak_label = f"{abs(foreign_streak)}일 순매도"
+            streak_color = "#DC2626"
+        else:
+            streak_label, streak_color = "보합", "#6B7280"
+
+        if combined_20 > 0:
+            trend_label, trend_color = "순매수 우위", "#15803D"
+        elif combined_20 < 0:
+            trend_label, trend_color = "순매도 우위", "#DC2626"
+        else:
+            trend_label, trend_color = "혼조", "#6B7280"
+
+        if pd.notna(holding_change) and holding_change > 0:
+            holding_color = "#15803D"
+        elif pd.notna(holding_change) and holding_change < 0:
+            holding_color = "#DC2626"
+        else:
+            holding_color = "#6B7280"
+
+        if individual_5 > 0 and combined_5 < 0:
+            individual_label, individual_color = "개인만 매수", "#B45309"
+        elif individual_5 < 0 and combined_5 > 0:
+            individual_label, individual_color = "개인만 매도", "#2563EB"
+        elif individual_5 > 0:
+            individual_label, individual_color = "동반 매수", "#15803D"
+        elif individual_5 < 0:
+            individual_label, individual_color = "동반 매도", "#DC2626"
+        else:
+            individual_label, individual_color = "혼조", "#6B7280"
+
+        combo_key = f"flow_combo_{profile.code}"
+        streak_key = f"flow_streak_{profile.code}"
+        trend_key = f"flow_trend_{profile.code}"
+        holding_key = f"flow_holding_{profile.code}"
+        individual_key = f"flow_individual_{profile.code}"
+        st.markdown("**수급 해석**")
+        st.markdown(
+            metric_color_style(combo_key, combo_color)
+            + metric_color_style(streak_key, streak_color)
+            + metric_color_style(trend_key, trend_color)
+            + metric_color_style(holding_key, holding_color)
+            + metric_color_style(individual_key, individual_color),
+            unsafe_allow_html=True,
+        )
+        insight_columns = st.columns(5)
+        with insight_columns[0]:
+            with st.container(key=combo_key):
+                st.metric(
+                    "수급 조합",
+                    combo_label,
+                    help="외국인·기관 5일 누적 부호 조합입니다.",
+                    border=True,
+                )
+        with insight_columns[1]:
+            with st.container(key=streak_key):
+                st.metric(
+                    "외국인 연속",
+                    streak_label,
+                    help="외국인 최근 연속 순매수·순매도 일수입니다.",
+                    border=True,
+                )
+        with insight_columns[2]:
+            with st.container(key=trend_key):
+                st.metric(
+                    "20일 수급",
+                    trend_label,
+                    help="외국인+기관 20일 누적 순매수 방향입니다.",
+                    border=True,
+                )
+        with insight_columns[3]:
+            with st.container(key=holding_key):
+                st.metric(
+                    "외국인 보유율",
+                    (
+                        f"{holding_change:+.2f}%p"
+                        if pd.notna(holding_change)
+                        else "-"
+                    ),
+                    help="외국인 보유율의 5거래일 변화입니다.",
+                    border=True,
+                )
+        with insight_columns[4]:
+            with st.container(key=individual_key):
+                st.metric(
+                    "개인 수급",
+                    individual_label,
+                    help="개인 5일 누적과 외국인+기관 방향을 비교합니다.",
+                    border=True,
+                )
+
     else:
         card_columns[3].metric(
             "20일 평균 거래량",
@@ -2920,6 +3046,60 @@ RSI가 70을 넘어도 추세가 계속 강할 수 있고, 30 아래에서도 �
 
 밴드 이탈은 추세 지속의 신호일 수도 있고, 평균 회귀의 신호일 수도 있습니다.
 거래량과 추세를 함께 확인하세요.
+"""
+        )
+
+    with st.expander("수급 (투자자별 순매수)"):
+        st.markdown(
+            """
+**순매수 = 매수량 − 매도량**입니다. 양수면 그 투자자 집단이 순매수, 음수면 순매도입니다.
+
+- **외국인**: 글로벌 자금 흐름과 장기 수급을 보여줍니다. 보유율 변화와 함께 보세요.
+- **기관**: 연기금·자산운용·보험·증권사 등을 합산합니다. ETF 설정·환매와 프로그램 매매의 영향을 받습니다.
+- **개인**: 외국인·기관과 반대 방향으로 움직이는 경우가 많습니다.
+
+**5일·20일 누적**은 하루치 노이즈를 줄이고 수급 방향을 보기 위한 값입니다.
+
+| 상황 | 해석 |
+|---|---|
+| 외국인 + 기관 동반 순매수 | 수급 개선, 추세 지속에 우호적 |
+| 외국인 순매수 전환 + 거래량 증가 | 추세 전환 참고 신호 |
+| 주가 상승 + 외국인 순매도 | 상승 지속성 약화 가능 |
+| 외국인 보유율 하락 + 기관 순매도 | 수급 이탈 주의 |
+
+**한계**: 연기금·ETF·프로그램 매매, 공매도·대차 거래, 장외 거래는 순매수에 그대로 반영되지 않습니다. 하루치 수급은 이벤트성 매매로 왜곡될 수 있으므로 5일·20일 누적과 함께 보세요.
+"""
+        )
+    with st.expander("거래량 · OBV · MFI"):
+        st.markdown(
+            """
+**거래량 배율 = 당일 거래량 ÷ 20일 평균 거래량**
+
+| 배율 | 표시 | 의미 |
+|---|---|---|
+| 2.0배 이상 | 급증 | 강한 관심·이벤트 가능 |
+| 1.5~2.0배 | 증가 | 관심 증가 |
+| 0.5~1.5배 | 보통 | 평균 수준 |
+| 0.5배 이하 | 감소 | 관심 저하·휴식 |
+
+**가격-거래량 조합**
+
+| 가격 | 거래량 | 해석 |
+|---|---|---|
+| 상승 | 증가 | 추세 신뢰도 높음 |
+| 상승 | 감소 | 상승 동력 약화 |
+| 하락 | 증가 | 매도 압력 강함 |
+| 하락 | 감소 | 매도 소강 |
+
+**OBV (On-Balance Volume)** 는 상승일 거래량을 더하고 하락일 거래량을 빼서 누적한 값입니다. 주가와 OBV가 같이 상승하면 매수세 유입으로 보고, 주가는 오르는데 OBV가 하락하면 **다이버전스**로 추세 약화를 의심합니다.
+
+**MFI (Money Flow Index, 14일)** 는 거래량을 반영한 RSI입니다.
+
+- **80 이상**: 과매수
+- **20 이하**: 과매도
+- **50 이상**: 상승 우위, **50 미만**: 하락 우위
+
+MFI는 가격만 보는 RSI보다 거래량을 반영하지만, 급등락·블록딜이 있으면 왜곡될 수 있습니다. 거래량 배율·이동평균과 함께 확인하세요.
 """
         )
 
