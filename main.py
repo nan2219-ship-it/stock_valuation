@@ -2800,6 +2800,102 @@ def render_chart_analysis(bundle: ds.StockBundle) -> None:
                     border=True,
                 )
 
+        foreign_prev_5 = (
+            float(flow["foreign"].iloc[-10:-5].sum())
+            if len(flow) >= 10
+            else float("nan")
+        )
+        price_5d = (
+            float(close.iloc[-1] / close.iloc[-6] - 1)
+            if len(close) >= 6 and pd.notna(close.iloc[-6]) and close.iloc[-6] > 0
+            else float("nan")
+        )
+        mixed_sign = (foreign_5 > 0 > institution_5) or (
+            foreign_5 < 0 < institution_5
+        )
+        near_zero = (
+            abs(combined_5) <= (abs(foreign_5) + abs(institution_5)) * 0.2
+            if (abs(foreign_5) + abs(institution_5)) > 0
+            else True
+        )
+        scenario_improve = foreign_5 > 0 and institution_5 > 0
+        scenario_turn = (
+            pd.notna(foreign_prev_5)
+            and foreign_prev_5 < 0
+            and foreign_5 > 0
+            and pd.notna(volume_ratio)
+            and volume_ratio >= 1.5
+        )
+        scenario_weaken = (
+            pd.notna(price_5d) and price_5d > 0 and foreign_5 < 0
+        )
+        scenario_exit = (
+            pd.notna(holding_change)
+            and holding_change < 0
+            and institution_5 < 0
+        )
+        scenario_balance = (
+            not scenario_improve
+            and not scenario_turn
+            and not scenario_weaken
+            and not scenario_exit
+            and (mixed_sign or near_zero)
+        )
+
+        scenario_specs = [
+            (
+                "수급 개선",
+                "동반 순매수" if scenario_improve else "미해당",
+                scenario_improve,
+                "#15803D",
+            ),
+            (
+                "추세 전환",
+                "신호" if scenario_turn else "미해당",
+                scenario_turn,
+                "#16A34A",
+            ),
+            (
+                "상승 약화",
+                "주의" if scenario_weaken else "미해당",
+                scenario_weaken,
+                "#B45309",
+            ),
+            (
+                "수급 이탈",
+                "경계" if scenario_exit else "미해당",
+                scenario_exit,
+                "#DC2626",
+            ),
+            (
+                "수급 균형",
+                "중립" if scenario_balance else "미해당",
+                scenario_balance,
+                "#2563EB",
+            ),
+        ]
+        st.markdown("**수급 시나리오**")
+        st.markdown(
+            "".join(
+                metric_color_style(
+                    f"flow_scenario_{index}_{profile.code}",
+                    color if active else "#9CA3AF",
+                )
+                for index, (_, _, active, color) in enumerate(scenario_specs)
+            ),
+            unsafe_allow_html=True,
+        )
+        scenario_columns = st.columns(5)
+        for index, (label, value, active, color) in enumerate(scenario_specs):
+            with scenario_columns[index]:
+                with st.container(key=f"flow_scenario_{index}_{profile.code}"):
+                    st.metric(
+                        label,
+                        value,
+                        border=True,
+                        help="현재 5일 수급과 가격·거래량·보유율 조건으로 판정합니다.",
+                    )
+
     else:
         card_columns[3].metric(
             "20일 평균 거래량",
@@ -3066,6 +3162,14 @@ RSI가 70을 넘어도 추세가 계속 강할 수 있고, 30 아래에서도 �
 | 외국인 순매수 전환 + 거래량 증가 | 추세 전환 참고 신호 |
 | 주가 상승 + 외국인 순매도 | 상승 지속성 약화 가능 |
 | 외국인 보유율 하락 + 기관 순매도 | 수급 이탈 주의 |
+
+**수급 시나리오 카드**는 다음 조건을 자동 판정합니다.
+
+- **수급 개선**: 외국인+기관 5일 동반 순매수
+- **추세 전환**: 직전 5일 외국인 순매도 → 최근 5일 순매수 + 거래량 1.5배 이상
+- **상승 약화**: 주가 5일 상승 + 외국인 5일 순매도
+- **수급 이탈**: 외국인 보유율 5일 하락 + 기관 5일 순매도
+- **수급 균형**: 위 조건에 해당하지 않고 혼조·중립
 
 **한계**: 연기금·ETF·프로그램 매매, 공매도·대차 거래, 장외 거래는 순매수에 그대로 반영되지 않습니다. 하루치 수급은 이벤트성 매매로 왜곡될 수 있으므로 5일·20일 누적과 함께 보세요.
 """
