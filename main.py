@@ -170,6 +170,100 @@ def metric_color_style(key: str, color: str) -> str:
     )
 
 
+def _report_table(frame: pd.DataFrame | None) -> str:
+    if frame is None or frame.empty:
+        return "<p class='meta'>데이터 없음</p>"
+    return frame.to_html(index=False, border=0, classes="rpt", escape=True)
+
+
+def _report_metrics(items: list[tuple[str, str]]) -> str:
+    cells = "".join(
+        "<div class='metric'>"
+        f"<div class='l'>{html.escape(str(label))}</div>"
+        f"<div class='v'>{html.escape(str(value))}</div>"
+        "</div>"
+        for label, value in items
+    )
+    return f"<div class='metrics'>{cells}</div>"
+
+
+def _report_document(
+    title: str,
+    subtitle: str,
+    sections: list[tuple[str, str]],
+) -> str:
+    stamp = pd.Timestamp.now().strftime("%Y-%m-%d %H:%M")
+    body = "".join(
+        f"<section><h2>{html.escape(name)}</h2>{content}</section>"
+        for name, content in sections
+    )
+    return f"""<!DOCTYPE html>
+<html lang="ko"><head><meta charset="utf-8">
+<title>{html.escape(title)}</title>
+<style>
+body{{font-family:'Malgun Gothic','Apple SD Gothic Neo',sans-serif;max-width:1100px;margin:24px auto;padding:0 18px;color:#111827;line-height:1.55;}}
+h1{{font-size:26px;margin:0 0 4px;border-bottom:3px solid #8b1e2d;padding-bottom:10px;}}
+h2{{font-size:19px;color:#8b1e2d;margin:30px 0 10px;border-bottom:1px solid #e5e7eb;padding-bottom:6px;}}
+h3{{font-size:14px;color:#374151;margin:18px 0 6px;}}
+.meta{{color:#6b7280;font-size:12px;}}
+.metrics{{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin:12px 0 18px;}}
+.metric{{border:1px solid #e5e7eb;border-radius:6px;padding:10px 12px;background:#fafafa;}}
+.metric .l{{font-size:11px;color:#6b7280;margin-bottom:4px;}}
+.metric .v{{font-size:17px;font-weight:700;}}
+table.rpt{{width:100%;border-collapse:collapse;font-size:12px;margin:8px 0 18px;}}
+table.rpt th{{background:#f3f4f6;border:1px solid #d1d5db;padding:6px 8px;text-align:left;}}
+table.rpt td{{border:1px solid #e5e7eb;padding:6px 8px;vertical-align:top;}}
+table.rpt tr:nth-child(even) td{{background:#fafafa;}}
+@media print{{body{{margin:0;max-width:none;padding:0;}} h2{{page-break-after:avoid;}} table.rpt{{page-break-inside:avoid;}}}}
+</style></head><body>
+<h1>{html.escape(title)}</h1>
+<div class="meta">{html.escape(subtitle)} · 생성 {stamp}</div>
+{body}
+</body></html>"""
+
+
+def _render_report_ui(
+    prefix: str,
+    title: str,
+    subtitle: str,
+    specs: list[dict[str, object]],
+) -> None:
+    st.divider()
+    with st.expander("📄 결과 문서로 저장 (HTML)"):
+        st.caption(
+            "저장할 항목을 선택하세요. 기본값은 전체 선택입니다. "
+            "내려받은 HTML을 브라우저에서 열고 인쇄 → PDF 저장을 선택하면 PDF로도 보관할 수 있습니다."
+        )
+        selected: list[dict[str, object]] = []
+        columns = st.columns(3)
+        for index, spec in enumerate(specs):
+            with columns[index % 3]:
+                if st.checkbox(
+                    str(spec["label"]),
+                    value=True,
+                    key=f"report_{prefix}_{spec['key']}",
+                ):
+                    selected.append(spec)
+        if not selected:
+            st.info("저장할 항목을 하나 이상 선택하세요.")
+            return
+        sections: list[tuple[str, str]] = []
+        for spec in selected:
+            try:
+                content = spec["builder"]()  # type: ignore[operator]
+            except Exception as exc:
+                content = f"<p class='meta'>생성 오류: {html.escape(str(exc))}</p>"
+            sections.append((str(spec["label"]), str(content)))
+        document = _report_document(title, subtitle, sections)
+        st.download_button(
+            "HTML 다운로드",
+            document.encode("utf-8"),
+            file_name=f"{prefix}_report_{pd.Timestamp.now():%Y%m%d_%H%M}.html",
+            mime="text/html",
+            key=f"download_{prefix}",
+        )
+
+
 def _heat_color(value: float, baseline: float, span: float) -> str:
     """Blue below the baseline, black at it, red above it."""
     if (
@@ -3222,6 +3316,217 @@ MFI는 가격만 보는 RSI보다 거래량을 반영하지만, 급등락·블�
 """
         )
 
+    def _tech_summary() -> str:
+        return _report_metrics(
+            [
+                ("종가", fmt_price(last_close)),
+                ("이동평균 배열", alignment),
+                ("최근 크로스", cross_label),
+                (
+                    "RSI (14)",
+                    f"{rsi_last:.1f} · {rsi_label}" if pd.notna(rsi_last) else "-",
+                ),
+                (
+                    "볼린저 위치",
+                    f"{pct_b_last * 100:.0f}% · {band_label}"
+                    if pd.notna(pct_b_last)
+                    else "-",
+                ),
+                (
+                    "거래량 배율",
+                    f"{volume_ratio:.2f}배 · {volume_label}"
+                    if pd.notna(volume_ratio)
+                    else "-",
+                ),
+                ("OBV 추세", obv_label),
+                (
+                    "MFI (14)",
+                    f"{mfi_last:.1f} · {mfi_label}" if pd.notna(mfi_last) else "-",
+                ),
+            ]
+        )
+
+    def _tech_ma() -> str:
+        rows = [
+            {
+                "지표": f"MA{period}",
+                "값": fmt_price(mas[period].iloc[-1]),
+            }
+            for period in (5, 20, 60, 120)
+        ]
+        rows.append({"지표": "이동평균 배열", "값": alignment})
+        rows.append({"지표": "최근 크로스 (5·20)", "값": cross_label})
+        return _report_table(pd.DataFrame(rows))
+
+    def _tech_oscillators() -> str:
+        return _report_table(
+            pd.DataFrame(
+                [
+                    {
+                        "지표": "RSI (14)",
+                        "값": f"{rsi_last:.1f}" if pd.notna(rsi_last) else "-",
+                        "판단": rsi_label,
+                    },
+                    {
+                        "지표": "볼린저 %B",
+                        "값": f"{pct_b_last * 100:.1f}%"
+                        if pd.notna(pct_b_last)
+                        else "-",
+                        "판단": band_label,
+                    },
+                    {
+                        "지표": "MFI (14)",
+                        "값": f"{mfi_last:.1f}" if pd.notna(mfi_last) else "-",
+                        "판단": mfi_label,
+                    },
+                ]
+            )
+        )
+
+    def _tech_levels() -> str:
+        data = _technical_level_data(prices, close, choice)
+        rows = []
+        for index, zone in enumerate(data["supports"], start=1):
+            rows.append(
+                {
+                    "구분": f"지지 {index}",
+                    "가격 구간": (
+                        f"{fmt_price(float(zone['low']))} ~ "
+                        f"{fmt_price(float(zone['high']))}"
+                    ),
+                    "터치": f"{int(zone['touches'])}회",
+                }
+            )
+        for index, zone in enumerate(data["resistances"], start=1):
+            rows.append(
+                {
+                    "구분": f"저항 {index}",
+                    "가격 구간": (
+                        f"{fmt_price(float(zone['low']))} ~ "
+                        f"{fmt_price(float(zone['high']))}"
+                    ),
+                    "터치": f"{int(zone['touches'])}회",
+                }
+            )
+        for label, info in (
+            ("상승 추세선", data["uptrend"]),
+            ("하락 추세선", data["downtrend"]),
+        ):
+            if info is None:
+                continue
+            end_value = _trendline_value(info, data["subset"].index[-1])
+            rows.append(
+                {
+                    "구분": label,
+                    "가격 구간": (
+                        f"{pd.Timestamp(info['start']).strftime('%Y-%m-%d')} "
+                        f"{fmt_price(float(info['start_price']))} → "
+                        f"{fmt_price(end_value)}"
+                    ),
+                    "터치": f"{int(info['touches'])}회",
+                }
+            )
+        return _report_table(pd.DataFrame(rows))
+
+    def _tech_flow() -> str:
+        if flow is None or flow.empty:
+            return "<p class='meta'>수급 데이터가 없습니다. 미국 종목은 투자자별 수급을 제공하지 않습니다.</p>"
+        foreign_5 = float(flow["foreign"].tail(5).sum())
+        institution_5 = float(flow["institution"].tail(5).sum())
+        individual_5 = float(flow["individual"].tail(5).sum())
+        foreign_20 = float(flow["foreign"].tail(20).sum())
+        institution_20 = float(flow["institution"].tail(20).sum())
+        metrics = _report_metrics(
+            [
+                ("외국인 5일", _fmt_shares(foreign_5)),
+                ("기관 5일", _fmt_shares(institution_5)),
+                ("개인 5일", _fmt_shares(individual_5)),
+                ("외국인 20일", _fmt_shares(foreign_20)),
+                ("기관 20일", _fmt_shares(institution_20)),
+                ("수급 시나리오", scenario_label),
+            ]
+        )
+        recent = flow.tail(10).copy()
+        recent.index = [pd.Timestamp(index).strftime("%Y-%m-%d") for index in recent.index]
+        display = pd.DataFrame(
+            {
+                "날짜": recent.index,
+                "외국인": recent["foreign"].map(_fmt_shares),
+                "기관": recent["institution"].map(_fmt_shares),
+                "개인": recent["individual"].map(_fmt_shares),
+                "외국인 보유율": recent["foreign_hold"].map(
+                    lambda value: f"{value:.2f}%" if pd.notna(value) else "-"
+                ),
+            }
+        )
+        return metrics + "<h3>최근 10거래일</h3>" + _report_table(display)
+
+    def _tech_indicator_table() -> str:
+        rows = [
+            {"지표": "MA5", "값": fmt_price(mas[5].iloc[-1])},
+            {"지표": "MA20", "값": fmt_price(mas[20].iloc[-1])},
+            {"지표": "MA60", "값": fmt_price(mas[60].iloc[-1])},
+            {"지표": "MA120", "값": fmt_price(mas[120].iloc[-1])},
+            {"지표": "이동평균 배열", "값": alignment},
+            {"지표": "최근 크로스", "값": cross_label},
+            {
+                "지표": "RSI (14)",
+                "값": f"{rsi_last:.1f} · {rsi_label}"
+                if pd.notna(rsi_last)
+                else "-",
+            },
+            {
+                "지표": "볼린저 %B",
+                "값": f"{pct_b_last * 100:.1f}% · {band_label}"
+                if pd.notna(pct_b_last)
+                else "-",
+            },
+            {
+                "지표": "거래량 배율",
+                "값": f"{volume_ratio:.2f}배 · {volume_label}"
+                if pd.notna(volume_ratio)
+                else "-",
+            },
+            {"지표": "OBV 추세", "값": obv_label},
+            {
+                "지표": "MFI (14)",
+                "값": f"{mfi_last:.1f} · {mfi_label}"
+                if pd.notna(mfi_last)
+                else "-",
+            },
+        ]
+        return _report_table(pd.DataFrame(rows))
+
+    _render_report_ui(
+        f"technical_{profile.code}",
+        f"{profile.name} ({profile.code}) 기술적 분석 리포트",
+        f"{profile.market} · 현재가 {fmt_price(profile.price)}",
+        [
+            {"key": "summary", "label": "요약 카드", "builder": _tech_summary},
+            {"key": "ma", "label": "이동평균선", "builder": _tech_ma},
+            {
+                "key": "oscillators",
+                "label": "RSI·볼린저",
+                "builder": _tech_oscillators,
+            },
+            {
+                "key": "levels",
+                "label": "추세선·지지/저항",
+                "builder": _tech_levels,
+            },
+            {
+                "key": "flow",
+                "label": "수급·거래량",
+                "builder": _tech_flow,
+            },
+            {
+                "key": "indicator_table",
+                "label": "현재 지표 요약",
+                "builder": _tech_indicator_table,
+            },
+        ],
+    )
+
     st.caption(
         "이 페이지의 지표는 과거 가격 데이터를 기반으로 한 참고 자료이며, "
         "투자 판단과 책임은 사용자에게 있습니다."
@@ -4240,6 +4545,213 @@ def render_dashboard(bundle: ds.StockBundle) -> None:
     if bundle.annual is None or bundle.annual.empty:
         st.warning("Yahoo Finance 상세 재무제표를 불러오지 못했습니다. 네이버 요약값과 직접 입력으로 계산합니다.")
 
+
+    def _dashboard_metrics() -> str:
+        items = [
+            ("현재가", fmt_price(profile.price)),
+            ("시가총액", fmt_market_cap(profile.market_cap)),
+            ("PER", fmt_multiple(bundle.metrics.get("per", float("nan")))),
+            ("PBR", fmt_multiple(bundle.metrics.get("pbr", float("nan")))),
+            ("ROE", fmt_pct(defaults["roe"])),
+            (
+                "배당수익률",
+                fmt_pct(bundle.metrics.get("dividend_yield", float("nan"))),
+            ),
+            ("EPS", fmt_price(bundle.metrics.get("eps", float("nan")))),
+            ("BPS", fmt_price(bundle.metrics.get("bps", float("nan")))),
+            ("주당배당금", fmt_price(bundle.metrics.get("dividend", float("nan")))),
+            (
+                "52주 최고",
+                fmt_price(bundle.metrics.get("high_52w", float("nan"))),
+            ),
+            (
+                "52주 최저",
+                fmt_price(bundle.metrics.get("low_52w", float("nan"))),
+            ),
+            ("발행주식수", f"{profile.shares / 1e6:,.1f}백만주" if pd.notna(profile.shares) else "-"),
+        ]
+        return _report_metrics(items)
+
+    def _dashboard_pegr() -> str:
+        items = [
+            ("PEGR", fmt_multiple(pegr) if pd.notna(pegr) else "N/M"),
+            ("성장률", fmt_pct(pegr_growth) if pd.notna(pegr_growth) else "-"),
+            ("산출 기준", pegr_basis or "-"),
+            (
+                "동일 업종 PER",
+                fmt_multiple(getattr(bundle, "industry_per", float("nan"))),
+            ),
+            (
+                "동일 업종 PBR",
+                fmt_multiple(getattr(bundle, "industry_pbr", float("nan"))),
+            ),
+        ]
+        return _report_metrics(items)
+
+    def _dashboard_history() -> str:
+        history = ds.build_valuation_history(bundle, years=5)
+        if history is None or history.empty:
+            return "<p class='meta'>밸류에이션 이력이 없습니다.</p>"
+        blocks = []
+        for metric, label in (("PER", "PER"), ("PBR", "PBR"), ("PS", "P/S")):
+            if metric not in history.columns:
+                continue
+            series = pd.to_numeric(history[metric], errors="coerce").dropna()
+            if series.empty:
+                continue
+            blocks.append(
+                f"<h3>{label}</h3>"
+                + _report_metrics(
+                    [
+                        ("현재", fmt_multiple(series.iloc[-1])),
+                        ("5년 평균", fmt_multiple(series.mean())),
+                        ("최고", fmt_multiple(series.max())),
+                        ("최저", fmt_multiple(series.min())),
+                    ]
+                )
+            )
+        return "".join(blocks) or "<p class='meta'>이력이 없습니다.</p>"
+
+    def _dashboard_bands() -> str:
+        blocks = []
+        for metric in ("PER", "PBR"):
+            frame = ds.build_valuation_bands(bundle, metric, 5)
+            if frame is None or frame.empty:
+                continue
+            labels = list(frame.attrs.get("labels") or [])
+            rows = []
+            for index, label in enumerate(labels, start=1):
+                column = f"band{index}"
+                if column in frame.columns:
+                    rows.append(
+                        {
+                            "밴드": label,
+                            "최근값": fmt_price(float(frame[column].iloc[-1])),
+                        }
+                    )
+            current = bundle.metrics.get(
+                "per" if metric == "PER" else "pbr", float("nan")
+            )
+            blocks.append(
+                f"<h3>{metric}</h3>"
+                + _report_metrics([("현재 배수", fmt_multiple(current))])
+                + _report_table(pd.DataFrame(rows))
+            )
+        return "".join(blocks) or "<p class='meta'>밴드 데이터가 없습니다.</p>"
+
+    def _dashboard_financials() -> str:
+        annual = bundle.annual
+        if annual is None or annual.empty:
+            return "<p class='meta'>연간 재무제표가 없습니다.</p>"
+        fields = [
+            ("TotalRevenue", "매출액"),
+            ("OperatingIncome", "영업이익"),
+            ("NetIncome", "당기순이익"),
+            ("EBITDA", "EBITDA"),
+            ("FreeCashFlow", "잉여현금흐름"),
+        ]
+        display = pd.DataFrame(
+            {"연도": [pd.Timestamp(index).strftime("%Y") for index in annual.tail(5).index]}
+        )
+        tail = annual.tail(5)
+        for field, label in fields:
+            display[label] = (
+                tail[field].map(fmt_eok)
+                if field in tail.columns
+                else "-"
+            )
+        return _report_table(display)
+
+    def _dashboard_consensus() -> str:
+        years = defaults.get("consensus_years", {}) or {}
+        if not years:
+            return "<p class='meta'>연도별 컨센서스가 없습니다.</p>"
+        rows = []
+        for year, data in sorted(years.items()):
+            rows.append(
+                {
+                    "연도": f"{year}E",
+                    "매출": fmt_eok(data.get("revenue", float("nan"))),
+                    "영업이익": fmt_eok(data.get("ebit", float("nan"))),
+                    "순이익": fmt_eok(data.get("net_income", float("nan"))),
+                    "EPS": fmt_price(data.get("eps", float("nan"))),
+                    "BPS": fmt_price(data.get("bps", float("nan"))),
+                    "출처": data.get("source", ""),
+                }
+            )
+        return _report_table(pd.DataFrame(rows))
+
+    def _dashboard_default_valuation() -> str:
+        rows = []
+        try:
+            dcf = val.run_dcf(default_dcf_inputs(defaults))
+            rows.append(
+                (
+                    "DCF",
+                    fmt_price(dcf.value_per_share),
+                    fmt_pct(val.upside(dcf.value_per_share, profile.price), signed=True),
+                )
+            )
+        except Exception:
+            pass
+        try:
+            rim = val.run_rim(default_rim_inputs(defaults))
+            rows.append(
+                (
+                    "RIM",
+                    fmt_price(rim.value_per_share),
+                    fmt_pct(val.upside(rim.value_per_share, profile.price), signed=True),
+                )
+            )
+        except Exception:
+            pass
+        try:
+            ev = val.run_ev_ebitda(default_ev_inputs(defaults))
+            rows.append(
+                (
+                    "EV/EBITDA",
+                    fmt_price(ev.value_per_share),
+                    fmt_pct(val.upside(ev.value_per_share, profile.price), signed=True),
+                )
+            )
+        except Exception:
+            pass
+        if not rows:
+            return "<p class='meta'>기본 가정 밸류에이션을 계산할 수 없습니다.</p>"
+        return _report_table(
+            pd.DataFrame(rows, columns=["모델", "적정주가", "상승여력"])
+        )
+
+    _render_report_ui(
+        f"dashboard_{profile.code}",
+        f"{profile.name} ({profile.code}) 대시보드 리포트",
+        f"{profile.market} · 현재가 {fmt_price(profile.price)}",
+        [
+            {"key": "metrics", "label": "핵심 지표", "builder": _dashboard_metrics},
+            {"key": "pegr", "label": "PEGR·업종 배수", "builder": _dashboard_pegr},
+            {
+                "key": "history",
+                "label": "밸류에이션 추이",
+                "builder": _dashboard_history,
+            },
+            {"key": "bands", "label": "PER·PBR 밴드", "builder": _dashboard_bands},
+            {
+                "key": "financials",
+                "label": "최근 연간 실적",
+                "builder": _dashboard_financials,
+            },
+            {
+                "key": "consensus",
+                "label": "연도별 컨센서스",
+                "builder": _dashboard_consensus,
+            },
+            {
+                "key": "default_valuation",
+                "label": "기본 가정 밸류에이션",
+                "builder": _dashboard_default_valuation,
+            },
+        ],
+    )
 
 def default_dcf_inputs(
     defaults: dict[str, float], consensus_mode: bool = True
@@ -6573,6 +7085,222 @@ def render_valuation(bundle: ds.StockBundle) -> None:
             st.info(
                 f"{basis_text} 모델별 기준이 다르므로 세 가지 결과의 범위를 함께 보세요."
             )
+
+    def _report_projection(frame: pd.DataFrame) -> pd.DataFrame:
+        display = frame.copy()
+        for column in display.columns:
+            if str(column) == "연도":
+                continue
+            series = pd.to_numeric(display[column], errors="coerce")
+            if "률" in str(column) or str(column) in ("ROE", "할인계수"):
+                display[column] = series.map(
+                    lambda value: fmt_pct(value) if pd.notna(value) else "-"
+                )
+            elif str(column) in ("EPS", "BPS", "기초 BPS", "기말 BPS"):
+                display[column] = series.map(fmt_price)
+            else:
+                display[column] = series.map(fmt_eok)
+        return display
+
+    def _report_dcf() -> str:
+        if dcf_result is None or dcf_inputs is None:
+            return "<p class='meta'>DCF 계산 결과가 없습니다.</p>"
+        metrics = _report_metrics(
+            [
+                ("적정주가", fmt_price(dcf_result.value_per_share)),
+                (
+                    "상승여력",
+                    fmt_pct(
+                        val.upside(dcf_result.value_per_share, profile.price),
+                        signed=True,
+                    ),
+                ),
+                ("기업가치(EV)", fmt_eok(dcf_result.enterprise_value)),
+                ("자기자본가치", fmt_eok(dcf_result.equity_value)),
+                ("PV(FCFF)", fmt_eok(dcf_result.pv_fcff)),
+                ("계속가치 비중", fmt_pct(dcf_result.terminal_share)),
+            ]
+        )
+        assumptions = pd.DataFrame(
+            [
+                ("WACC", fmt_pct(dcf_inputs.wacc)),
+                ("초기 성장률", fmt_pct(dcf_inputs.growth_start)),
+                ("영구성장률", fmt_pct(dcf_inputs.terminal_growth)),
+                ("유효법인세율", fmt_pct(dcf_inputs.tax_rate)),
+                ("감가상각비/매출", fmt_pct(dcf_inputs.da_pct)),
+                ("설비투자/매출", fmt_pct(dcf_inputs.capex_pct)),
+                ("순운전자본/매출", fmt_pct(dcf_inputs.nwc_pct)),
+                ("정상화 영업이익률", fmt_pct(dcf_inputs.normalized_margin)),
+                ("예측 기간", f"{dcf_inputs.years}년"),
+                ("기준연도", str(dcf_inputs.base_year)),
+                (
+                    "첫 예측연도 매출",
+                    fmt_eok(dcf_inputs.first_year_revenue)
+                    if dcf_inputs.first_year_revenue is not None
+                    else "-",
+                ),
+                (
+                    "첫 예측연도 영업이익",
+                    fmt_eok(dcf_inputs.first_year_ebit)
+                    if dcf_inputs.first_year_ebit is not None
+                    else "-",
+                ),
+            ],
+            columns=["항목", "값"],
+        )
+        return (
+            metrics
+            + "<h3>주요 가정</h3>"
+            + _report_table(assumptions)
+            + "<h3>예측 재무제표</h3>"
+            + _report_table(_report_projection(dcf_result.projection))
+        )
+
+    def _report_rim() -> str:
+        if rim_result is None or rim_inputs is None:
+            return "<p class='meta'>RIM 계산 결과가 없습니다.</p>"
+        metrics = _report_metrics(
+            [
+                ("적정주가", fmt_price(rim_result.value_per_share)),
+                (
+                    "상승여력",
+                    fmt_pct(
+                        val.upside(rim_result.value_per_share, profile.price),
+                        signed=True,
+                    ),
+                ),
+                ("자기자본가치", fmt_eok(rim_result.equity_value)),
+                ("PV(잔여이익)", fmt_eok(rim_result.pv_residual_income)),
+                ("계속가치 비중", fmt_pct(rim_result.terminal_share)),
+            ]
+        )
+        assumptions = pd.DataFrame(
+            [
+                ("자기자본비용(Ke)", fmt_pct(rim_inputs.cost_of_equity)),
+                ("초기 ROE", fmt_pct(rim_inputs.roe_start)),
+                ("영구 ROE", fmt_pct(rim_inputs.roe_terminal)),
+                ("배당성향", fmt_pct(rim_inputs.payout_ratio)),
+                ("기초 자기자본", fmt_eok(rim_inputs.book_value)),
+                ("예측 기간", f"{rim_inputs.years}년"),
+                ("기준연도", str(rim_inputs.base_year)),
+                (
+                    "ROE 기준",
+                    "평균자본" if rim_inputs.roe_basis == "average" else "기초자본",
+                ),
+            ],
+            columns=["항목", "값"],
+        )
+        return (
+            metrics
+            + "<h3>주요 가정</h3>"
+            + _report_table(assumptions)
+            + "<h3>예측 재무제표</h3>"
+            + _report_table(_report_projection(rim_result.projection))
+        )
+
+    def _report_ev() -> str:
+        if ev_result is None or ev_inputs is None:
+            return "<p class='meta'>EV/EBITDA 계산 결과가 없습니다.</p>"
+        metrics = _report_metrics(
+            [
+                ("적정주가", fmt_price(ev_result.value_per_share)),
+                (
+                    "상승여력",
+                    fmt_pct(
+                        val.upside(ev_result.value_per_share, profile.price),
+                        signed=True,
+                    ),
+                ),
+                ("기업가치(EV)", fmt_eok(ev_result.enterprise_value)),
+                ("자기자본가치", fmt_eok(ev_result.equity_value)),
+            ]
+        )
+        assumptions = pd.DataFrame(
+            [
+                ("EBITDA", fmt_eok(ev_inputs.ebitda)),
+                ("목표 배수", fmt_multiple(ev_inputs.multiple)),
+                ("순차입금", fmt_eok(ev_inputs.net_debt)),
+                ("발행주식수", f"{ev_inputs.shares / 1e6:,.1f}백만주"),
+            ],
+            columns=["항목", "값"],
+        )
+        return metrics + "<h3>주요 가정</h3>" + _report_table(assumptions)
+
+    def _report_scenarios() -> str:
+        blocks: list[str] = []
+        for model_name, items in (
+            ("DCF", dcf_scenario_results),
+            ("RIM", rim_scenario_results),
+            ("EV/EBITDA", ev_scenario_results),
+        ):
+            if not items:
+                continue
+            table_rows = []
+            for item in items:
+                result = item.get("result")
+                table_rows.append(
+                    {
+                        "시나리오": item.get("name"),
+                        "확률": fmt_pct(item.get("probability")),
+                        "적정주가": (
+                            fmt_price(result.value_per_share) if result else "-"
+                        ),
+                        "상승여력": (
+                            fmt_pct(
+                                val.upside(result.value_per_share, profile.price),
+                                signed=True,
+                            )
+                            if result
+                            else "-"
+                        ),
+                    }
+                )
+            blocks.append(
+                f"<h3>{model_name}</h3>"
+                + _report_table(pd.DataFrame(table_rows))
+            )
+        return "".join(blocks) or "<p class='meta'>시나리오 결과가 없습니다.</p>"
+
+    def _report_summary() -> str:
+        if not rows:
+            return "<p class='meta'>종합 비교 결과가 없습니다.</p>"
+        display = pd.DataFrame(rows)
+        display["적정주가"] = display["적정주가"].map(fmt_price)
+        display["상승여력"] = display["상승여력"].map(
+            lambda value: fmt_pct(value, signed=True)
+        )
+        values = [
+            float(row["적정주가"])
+            for row in rows
+            if pd.notna(row["적정주가"])
+        ]
+        extra = ""
+        if values:
+            average = float(np.mean(values))
+            extra = _report_metrics(
+                [
+                    ("평균 적정주가", fmt_price(average)),
+                    (
+                        "평균 상승여력",
+                        fmt_pct(val.upside(average, profile.price), signed=True),
+                    ),
+                    ("현재가", fmt_price(profile.price)),
+                ]
+            )
+        return extra + _report_table(display)
+
+    _render_report_ui(
+        f"valuation_{profile.code}",
+        f"{profile.name} ({profile.code}) 밸류에이션 리포트",
+        f"{profile.market} · 현재가 {fmt_price(profile.price)}",
+        [
+            {"key": "dcf", "label": "DCF (FCFF)", "builder": _report_dcf},
+            {"key": "rim", "label": "RIM", "builder": _report_rim},
+            {"key": "ev", "label": "EV/EBITDA", "builder": _report_ev},
+            {"key": "scenario", "label": "시나리오", "builder": _report_scenarios},
+            {"key": "summary", "label": "종합 비교", "builder": _report_summary},
+        ],
+    )
 
     st.divider()
     st.caption(
