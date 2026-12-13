@@ -1533,6 +1533,46 @@ def fetch_naver_peer_metrics(peers: list[str]) -> tuple[float, float]:
     )
 
 
+def fetch_naver_investor_flow(
+    code: str, limit: int = 40
+) -> pd.DataFrame:
+    """Daily foreign/institution/individual net buying from Naver."""
+    try:
+        response = requests.get(
+            f"{NAVER_API}/{code}/trend",
+            params={"pageSize": max(limit, 5)},
+            headers=MOBILE_HEADERS,
+            timeout=TIMEOUT,
+        )
+        response.raise_for_status()
+        payload = response.json()
+    except Exception:
+        return pd.DataFrame()
+    if not isinstance(payload, list):
+        return pd.DataFrame()
+    rows: list[dict[str, object]] = []
+    for item in payload[: max(limit, 1)]:
+        stamp = pd.to_datetime(
+            str(item.get("bizdate") or ""), format="%Y%m%d", errors="coerce"
+        )
+        if pd.isna(stamp):
+            continue
+        rows.append(
+            {
+                "date": stamp,
+                "foreign": _to_float(item.get("foreignerPureBuyQuant")),
+                "institution": _to_float(item.get("organPureBuyQuant")),
+                "individual": _to_float(item.get("individualPureBuyQuant")),
+                "foreign_hold": _to_float(item.get("foreignerHoldRatio")),
+                "volume": _to_float(item.get("accumulatedTradingVolume")),
+            }
+        )
+    if not rows:
+        return pd.DataFrame()
+    frame = pd.DataFrame(rows).set_index("date").sort_index()
+    return frame
+
+
 def fetch_naver_peer_per(peers: list[str]) -> float:
     return fetch_naver_peer_metrics(peers)[0]
 

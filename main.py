@@ -1383,6 +1383,69 @@ def _rsi(close: pd.Series, period: int = 14) -> pd.Series:
     return rsi
 
 
+def _obv(prices: pd.DataFrame) -> pd.Series:
+    close = pd.to_numeric(prices["Close"], errors="coerce")
+    volume = (
+        pd.to_numeric(prices["Volume"], errors="coerce")
+        if "Volume" in prices.columns
+        else pd.Series(0.0, index=prices.index)
+    )
+    direction = np.sign(close.diff().fillna(0.0))
+    return (direction * volume.fillna(0.0)).cumsum()
+
+
+def _mfi(prices: pd.DataFrame, period: int = 14) -> pd.Series:
+    close = pd.to_numeric(prices["Close"], errors="coerce")
+    high = (
+        pd.to_numeric(prices["High"], errors="coerce")
+        if "High" in prices.columns
+        else close
+    )
+    low = (
+        pd.to_numeric(prices["Low"], errors="coerce")
+        if "Low" in prices.columns
+        else close
+    )
+    volume = (
+        pd.to_numeric(prices["Volume"], errors="coerce")
+        if "Volume" in prices.columns
+        else pd.Series(0.0, index=prices.index)
+    )
+    typical = (high + low + close) / 3
+    raw = typical * volume.fillna(0.0)
+    positive = raw.where(typical > typical.shift(1), 0.0)
+    negative = raw.where(typical < typical.shift(1), 0.0)
+    pos_sum = positive.rolling(period, min_periods=period).sum()
+    neg_sum = negative.rolling(period, min_periods=period).sum()
+    ratio = pos_sum / neg_sum.replace(0.0, np.nan)
+    mfi = 100 - 100 / (1 + ratio)
+    mfi = mfi.mask((neg_sum == 0) & (pos_sum > 0), 100.0)
+    mfi = mfi.mask((neg_sum == 0) & (pos_sum == 0), 50.0)
+    return mfi
+
+
+def _mfi_zone(value: float) -> tuple[str, str]:
+    if value is None or pd.isna(value):
+        return "-", "#6B7280"
+    if value >= 80:
+        return "과매수", "#DC2626"
+    if value <= 20:
+        return "과매도", "#1D4ED8"
+    if value >= 50:
+        return "상승 우위", "#16A34A"
+    return "하락 우위", "#B45309"
+
+
+def _fmt_shares(value: float) -> str:
+    if value is None or pd.isna(value):
+        return "-"
+    if abs(value) >= 1e8:
+        return f"{value / 1e8:+,.1f}억주"
+    if abs(value) >= 1e4:
+        return f"{value / 1e4:+,.0f}만주"
+    return f"{value:+,.0f}주"
+
+
 def _last_cross(
     fast: pd.Series, slow: pd.Series
 ) -> tuple[pd.Timestamp | None, pd.Timestamp | None]:
@@ -1878,24 +1941,24 @@ def _render_buy_zone(
     )
     position_key = f"buy_position_{profile.code}"
     score_key = f"buy_score_{profile.code}"
-    zone_key = f"buy_zone_{profile.code}"
     st.markdown(
         metric_color_style(position_key, position_color)
-        + metric_color_style(score_key, score_color)
-        + (
-            f"<style>.st-key-{zone_key} [data-testid='stMetricValue'] "
-            "{ line-height: 1.2; }</style>"
-        ),
+        + metric_color_style(score_key, score_color),
         unsafe_allow_html=True,
     )
     zone_columns = st.columns(4)
     with zone_columns[0]:
-        with st.container(key=zone_key):
-            st.metric(
-                "매수 참고 구간",
-                f"{fmt_price(float(buy_zone['low']))}  \n"
-                f"~ {fmt_price(float(buy_zone['high']))}",
-                border=True,
+        with st.container(border=True):
+            st.markdown(
+                f"<div style='font-size:0.875rem;color:var(--text-color);opacity:0.65;margin-bottom:0.35rem;'>"
+                "매수 참고 구간</div>"
+                f"<div style='font-size:1.75rem;font-weight:600;line-height:1.25;color:var(--text-color);'>"
+                f"{fmt_price(float(buy_zone['low']))} "
+                "<span style='font-size:0.8rem;font-weight:400;opacity:0.7;'>하단</span><br>"
+                f"{fmt_price(float(buy_zone['high']))} "
+                "<span style='font-size:0.8rem;font-weight:400;opacity:0.7;'>상단</span>"
+                "</div>",
+                unsafe_allow_html=True,
             )
     with zone_columns[1]:
         with st.container(key=position_key):
@@ -2031,7 +2094,7 @@ def render_chart_analysis(bundle: ds.StockBundle) -> None:
         with st.container(key=f"rsi_value_{profile.code}"):
             st.metric(
                 "RSI (14)",
-                f"{rsi_last:.1f} · {rsi_label}" if pd.notna(rsi_last) else "-",
+                f"{rsi_last:.1f}  \n{rsi_label}" if pd.notna(rsi_last) else "-",
                 border=True,
             )
     with cards[4]:
@@ -2470,6 +2533,279 @@ def render_chart_analysis(bundle: ds.StockBundle) -> None:
         )
 
     st.divider()
+    st.subheader("수급 · 거래량")
+    volume = (
+        pd.to_numeric(prices["Volume"], errors="coerce").reindex(close.index)
+        if "Volume" in prices.columns
+        else pd.Series(float("nan"), index=close.index)
+    )
+    volume_ma5 = volume.rolling(5).mean()
+    volume_ma20 = volume.rolling(20).mean()
+    volume_ma60 = volume.rolling(60).mean()
+    volume_last = (
+        float(volume.iloc[-1]) if pd.notna(volume.iloc[-1]) else float("nan")
+    )
+    volume_avg20 = (
+        float(volume_ma20.iloc[-1])
+        if pd.notna(volume_ma20.iloc[-1])
+        else float("nan")
+    )
+    volume_ratio = (
+        volume_last / volume_avg20
+        if pd.notna(volume_last)
+        and pd.notna(volume_avg20)
+        and volume_avg20 > 0
+        else float("nan")
+    )
+    if pd.isna(volume_ratio):
+        volume_label, volume_color = "-", "#6B7280"
+    elif volume_ratio >= 2:
+        volume_label, volume_color = "급증", "#DC2626"
+    elif volume_ratio >= 1.5:
+        volume_label, volume_color = "증가", "#B45309"
+    elif volume_ratio <= 0.5:
+        volume_label, volume_color = "감소", "#2563EB"
+    else:
+        volume_label, volume_color = "보통", "#6B7280"
+
+    obv = _obv(prices).reindex(close.index)
+    obv_last = float(obv.iloc[-1]) if pd.notna(obv.iloc[-1]) else float("nan")
+    obv_base = (
+        float(obv.iloc[-21])
+        if len(obv) >= 21 and pd.notna(obv.iloc[-21])
+        else float("nan")
+    )
+    if pd.notna(obv_last) and pd.notna(obv_base):
+        obv_label = "상승" if obv_last > obv_base else "하락"
+        obv_color = "#16A34A" if obv_last > obv_base else "#DC2626"
+    else:
+        obv_label, obv_color = "-", "#6B7280"
+
+    mfi = _mfi(prices).reindex(close.index)
+    mfi_last = float(mfi.iloc[-1]) if pd.notna(mfi.iloc[-1]) else float("nan")
+    mfi_label, mfi_color = _mfi_zone(mfi_last)
+
+    is_us = str(profile.market).upper() == "US"
+    flow = load_investor_flow(profile.code) if not is_us else pd.DataFrame()
+    has_flow = flow is not None and not flow.empty
+
+    volume_key = f"volume_ratio_{profile.code}"
+    obv_key = f"obv_trend_{profile.code}"
+    mfi_key = f"mfi_value_{profile.code}"
+    st.markdown(
+        metric_color_style(volume_key, volume_color)
+        + metric_color_style(obv_key, obv_color)
+        + metric_color_style(mfi_key, mfi_color)
+        + (
+            f"<style>.st-key-{volume_key} [data-testid='stMetricValue'], "
+            f".st-key-{mfi_key} [data-testid='stMetricValue'] "
+            "{ white-space: pre-line; line-height: 1.2; }</style>"
+        ),
+        unsafe_allow_html=True,
+    )
+    card_columns = st.columns(5 if has_flow else 4)
+    with card_columns[0]:
+        with st.container(key=volume_key):
+            st.metric(
+                "거래량 배율",
+                (
+                    f"{volume_ratio:.2f}배  \n{volume_label}"
+                    if pd.notna(volume_ratio)
+                    else "-"
+                ),
+                border=True,
+            )
+    with card_columns[1]:
+        with st.container(key=obv_key):
+            st.metric(
+                "OBV 추세",
+                obv_label,
+                help="20거래일 전 대비 OBV 방향입니다.",
+                border=True,
+            )
+    with card_columns[2]:
+        with st.container(key=mfi_key):
+            st.metric(
+                "MFI (14)",
+                f"{mfi_last:.1f}  \n{mfi_label}" if pd.notna(mfi_last) else "-",
+                border=True,
+            )
+    if has_flow:
+        foreign_5 = float(flow["foreign"].tail(5).sum())
+        institution_5 = float(flow["institution"].tail(5).sum())
+        foreign_20 = float(flow["foreign"].tail(20).sum())
+        institution_20 = float(flow["institution"].tail(20).sum())
+        foreign_color = "#DC2626" if foreign_5 > 0 else "#2563EB"
+        institution_color = "#DC2626" if institution_5 > 0 else "#2563EB"
+        foreign_key = f"foreign_flow_{profile.code}"
+        institution_key = f"institution_flow_{profile.code}"
+        st.markdown(
+            metric_color_style(foreign_key, foreign_color)
+            + metric_color_style(institution_key, institution_color),
+            unsafe_allow_html=True,
+        )
+        with card_columns[3]:
+            with st.container(key=foreign_key):
+                st.metric(
+                    "외국인 5일",
+                    _fmt_shares(foreign_5),
+                    help=f"20일 누적 {_fmt_shares(foreign_20)}",
+                    border=True,
+                )
+        with card_columns[4]:
+            with st.container(key=institution_key):
+                st.metric(
+                    "기관 5일",
+                    _fmt_shares(institution_5),
+                    help=f"20일 누적 {_fmt_shares(institution_20)}",
+                    border=True,
+                )
+        holding_change = float("nan")
+        if "foreign_hold" in flow.columns and len(flow) >= 6:
+            holding_change = float(
+                flow["foreign_hold"].iloc[-1] - flow["foreign_hold"].iloc[-6]
+            )
+        st.caption(
+            f"5일 누적 — 외국인 {_fmt_shares(foreign_5)} · 기관 "
+            f"{_fmt_shares(institution_5)} · 개인 {_fmt_shares(flow['individual'].tail(5).sum())}"
+            + (
+                f" · 외국인 보유율 {holding_change:+.2f}%p"
+                if pd.notna(holding_change)
+                else ""
+            )
+        )
+    else:
+        card_columns[3].metric(
+            "20일 평균 거래량",
+            f"{volume_avg20:,.0f}주" if pd.notna(volume_avg20) else "-",
+            border=True,
+        )
+
+    st.markdown("**거래량과 이동평균**")
+    volume_tail = volume.tail(120)
+    up_days = close.diff().reindex(volume_tail.index) >= 0
+    volume_figure = go.Figure()
+    volume_figure.add_trace(
+        go.Bar(
+            x=volume_tail.index,
+            y=volume_tail.values,
+            name="거래량",
+            marker_color=[
+                "#DC2626" if flag else "#2563EB" for flag in up_days
+            ],
+            opacity=0.7,
+        )
+    )
+    for period, color in ((5, "#F39C12"), (20, "#2E86DE"), (60, "#27AE60")):
+        ma = {"5": volume_ma5, "20": volume_ma20, "60": volume_ma60}[str(period)]
+        volume_figure.add_trace(
+            go.Scatter(
+                x=volume_tail.index,
+                y=ma.reindex(volume_tail.index),
+                mode="lines",
+                name=f"거래량 MA{period}",
+                line=dict(color=color, width=1.2),
+            )
+        )
+    volume_figure.update_layout(
+        height=300,
+        margin=dict(l=10, r=10, t=10, b=10),
+        hovermode="x unified",
+        yaxis_title="거래량(주)",
+        legend=dict(orientation="h", y=-0.2),
+    )
+    st.plotly_chart(
+        volume_figure, width="stretch", key=f"volume_chart_{profile.code}"
+    )
+
+    if has_flow:
+        st.markdown("**투자자별 순매수 (최근 40거래일)**")
+        flow_tail = flow.tail(40)
+        flow_figure = go.Figure()
+        for column, label, color in (
+            ("foreign", "외국인", "#DC2626"),
+            ("institution", "기관", "#F39C12"),
+            ("individual", "개인", "#2563EB"),
+        ):
+            flow_figure.add_trace(
+                go.Bar(
+                    x=flow_tail.index,
+                    y=flow_tail[column],
+                    name=label,
+                    marker_color=color,
+                )
+            )
+        flow_figure.update_layout(
+            height=300,
+            margin=dict(l=10, r=10, t=10, b=10),
+            barmode="group",
+            hovermode="x unified",
+            yaxis_title="순매수(주)",
+            legend=dict(orientation="h", y=-0.2),
+        )
+        st.plotly_chart(
+            flow_figure, width="stretch", key=f"flow_chart_{profile.code}"
+        )
+
+    obv_column, mfi_column = st.columns(2)
+    with obv_column:
+        st.markdown("**OBV**")
+        obv_tail = obv.tail(120)
+        obv_figure = go.Figure(
+            go.Scatter(
+                x=obv_tail.index,
+                y=obv_tail.values,
+                mode="lines",
+                name="OBV",
+                line=dict(color="#8E44AD", width=1.8),
+            )
+        )
+        obv_figure.update_layout(
+            height=260,
+            margin=dict(l=10, r=10, t=10, b=10),
+            hovermode="x unified",
+            showlegend=False,
+        )
+        st.plotly_chart(
+            obv_figure, width="stretch", key=f"obv_chart_{profile.code}"
+        )
+    with mfi_column:
+        st.markdown("**MFI (14)**")
+        mfi_tail = mfi.tail(120)
+        mfi_figure = go.Figure()
+        mfi_figure.add_hrect(
+            y0=20,
+            y1=80,
+            fillcolor="rgba(148, 163, 184, 0.10)",
+            line_width=0,
+        )
+        mfi_figure.add_hline(
+            y=80, line_dash="dash", line_color="#DC2626", line_width=1
+        )
+        mfi_figure.add_hline(
+            y=20, line_dash="dash", line_color="#2563EB", line_width=1
+        )
+        mfi_figure.add_trace(
+            go.Scatter(
+                x=mfi_tail.index,
+                y=mfi_tail.values,
+                mode="lines",
+                name="MFI(14)",
+                line=dict(color="#8E44AD", width=1.8),
+            )
+        )
+        mfi_figure.update_layout(
+            height=260,
+            margin=dict(l=10, r=10, t=10, b=10),
+            hovermode="x unified",
+            showlegend=False,
+        )
+        mfi_figure.update_yaxes(range=[0, 100], title="MFI")
+        st.plotly_chart(
+            mfi_figure, width="stretch", key=f"mfi_chart_{profile.code}"
+        )
+
+    st.divider()
     st.subheader("현재 지표 요약")
     bandwidth_window = bandwidth.tail(252).dropna()
     bandwidth_percentile = (
@@ -2507,6 +2843,31 @@ def render_chart_analysis(bundle: ds.StockBundle) -> None:
                     else "-"
                 ),
             },
+            {
+                "지표": "거래량 배율",
+                "값": (
+                    f"{volume_ratio:.2f}배 · {volume_label}"
+                    if pd.notna(volume_ratio)
+                    else "-"
+                ),
+            },
+            {"지표": "OBV 추세", "값": obv_label},
+            {
+                "지표": "MFI (14)",
+                "값": (
+                    f"{mfi_last:.1f} · {mfi_label}"
+                    if pd.notna(mfi_last)
+                    else "-"
+                ),
+            },
+            *(
+                [
+                    {"지표": "외국인 5일", "값": _fmt_shares(foreign_5)},
+                    {"지표": "기관 5일", "값": _fmt_shares(institution_5)},
+                ]
+                if has_flow
+                else []
+            ),
         ]
     )
     st.dataframe(summary, hide_index=True, width="stretch")
@@ -7899,6 +8260,11 @@ def render_screener() -> None:
             on_click=_open_screener_selection,
             args=(str(row["Code"]), str(row["Name"]), str(row["Market"])),
         )
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def load_investor_flow(code: str) -> pd.DataFrame:
+    return ds.fetch_naver_investor_flow(code)
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
