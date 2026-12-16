@@ -336,6 +336,17 @@ def _normalize_us_code(values: pd.Series) -> pd.Series:
     )
 
 
+def _to_number_series(values: pd.Series) -> pd.Series:
+    """Parse numeric API fields that may come as comma/currency strings."""
+    cleaned = (
+        values.astype(str)
+        .str.replace(",", "", regex=False)
+        .str.replace("$", "", regex=False)
+        .str.strip()
+    )
+    return pd.to_numeric(cleaned, errors="coerce")
+
+
 def _fetch_sp500_listing() -> pd.DataFrame:
     """Scrape the S&P 500 constituents table from Wikipedia."""
     response = requests.get(WIKI_SP500_URL, headers=HEADERS, timeout=TIMEOUT)
@@ -429,12 +440,12 @@ def _fetch_naver_us_listing(market: str) -> pd.DataFrame:
                 else ""
             ),
             "Close": (
-                pd.to_numeric(df["closePriceRaw"], errors="coerce")
+                _to_number_series(df["closePriceRaw"])
                 if "closePriceRaw" in df.columns
                 else float("nan")
             ),
             "Marcap": (
-                pd.to_numeric(df["marketValueRaw"], errors="coerce")
+                _to_number_series(df["marketValueRaw"])
                 if "marketValueRaw" in df.columns
                 else float("nan")
             ),
@@ -525,6 +536,28 @@ def get_us_listing() -> pd.DataFrame:
         if missing.any() and not mapping.empty:
             df.loc[missing, column] = df.loc[missing, "Code"].map(mapping)
 
+    # Fill any remaining gaps (S&P 500 rows, partial Naver responses) from the
+    # bundled snapshot so downstream screens such as the Buffett indicator
+    # still have a market-cap total when a live endpoint is unavailable.
+    if snapshot is not None and not snapshot.empty and "Code" in snapshot.columns:
+        snap = snapshot.copy()
+        snap["Code"] = snap["Code"].astype(str).str.upper().str.strip()
+        snap = snap.drop_duplicates("Code").set_index("Code")
+        for column in ("ReutersCode", "Close", "Marcap"):
+            if column not in snap.columns or column not in df.columns:
+                continue
+            if column == "ReutersCode":
+                missing = (
+                    df[column].fillna("").astype(str).str.strip().eq("")
+                )
+            else:
+                missing = df[column].isna()
+            if missing.any():
+                mapped = df.loc[missing, "Code"].map(snap[column])
+                if column == "ReutersCode":
+                    mapped = mapped.fillna("").astype(str)
+                df.loc[missing, column] = mapped
+
     df["Name"] = df["Name"].astype(str).str.strip()
     df["Industry"] = df.get("Industry", "").fillna("").astype(str)
     df["Stocks"] = float("nan")
@@ -549,6 +582,15 @@ def get_us_listing() -> pd.DataFrame:
     )
     result.attrs["listing_failed_markets"] = list(snapshot_used or failed)
     return result
+
+
+def snapshot_market_cap(region: str = "US") -> float:
+    """Market-cap total from the bundled listing snapshot (offline fallback)."""
+    region = "US" if str(region).upper() == "US" else "KR"
+    snapshot = _load_snapshot(US_SNAPSHOT if region == "US" else "krx_listing.csv")
+    if snapshot is None or snapshot.empty or "Marcap" not in snapshot.columns:
+        return float("nan")
+    return float(pd.to_numeric(snapshot["Marcap"], errors="coerce").sum())
 
 
 def fetch_buffett_history(region: str) -> pd.DataFrame:

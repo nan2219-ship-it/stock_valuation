@@ -4270,23 +4270,57 @@ def compute_pegr(
     return float("nan"), float("nan"), ""
 
 
+_BUFFETT_GDP_FALLBACK: dict[str, tuple[float, int]] = {
+    "US": (30_769_700_000_000.0, 2025),
+    "KR": (2_663_342_600_000_000.0, 2025),
+}
+
+
+def _buffett_region(value: str) -> str:
+    text = str(value or "").strip().upper()
+    if text in {"KR", "KOR", "KOSPI", "KOSDAQ", "KONEX"}:
+        return "KR"
+    if text in {"US", "USA", "NASDAQ", "NYSE", "AMEX", "S&P500", "SP500"}:
+        return "US"
+    return "US" if "US" in text else "KR"
+
+
 def render_buffett_indicator(region: str) -> None:
     """Market-cap to GDP ratio for the selected market (Buffett Indicator)."""
-    region = "US" if str(region).upper() == "US" else "KR"
+    region = _buffett_region(region)
+    listing = None
     try:
         listing = load_listing(region)
     except Exception:
-        return
-    if listing is None or listing.empty or "Marcap" not in listing.columns:
-        return
+        listing = None
 
-    market_cap = float(pd.to_numeric(listing["Marcap"], errors="coerce").sum())
+    market_cap = float("nan")
+    cap_source = ""
+    if (
+        listing is not None
+        and not listing.empty
+        and "Marcap" in listing.columns
+    ):
+        market_cap = float(
+            pd.to_numeric(listing["Marcap"], errors="coerce").sum()
+        )
+        cap_source = "live"
+
     if pd.isna(market_cap) or market_cap <= 0:
-        return
+        fallback_cap = ds.snapshot_market_cap(region)
+        if pd.notna(fallback_cap) and fallback_cap > 0:
+            market_cap = fallback_cap
+            cap_source = "snapshot"
 
     gdp, gdp_year = load_nominal_gdp(region)
-    ratio = market_cap / gdp if pd.notna(gdp) and gdp > 0 else float("nan")
+    gdp_source = "World Bank 연간"
+    if pd.isna(gdp) or gdp <= 0:
+        fallback_gdp = _BUFFETT_GDP_FALLBACK.get(region)
+        if fallback_gdp is not None:
+            gdp, gdp_year = fallback_gdp
+            gdp_source = "World Bank 연간 · 내장 스냅샷"
 
+    ratio = market_cap / gdp if pd.notna(gdp) and gdp > 0 else float("nan")
     history = load_buffett_history(region)
     recent_average = (
         float(history["ratio"].tail(10).mean())
@@ -4304,6 +4338,12 @@ def render_buffett_indicator(region: str) -> None:
         if pd.notna(recent_average)
         else "장기 평균 데이터 없음"
     )
+    warning = ""
+    if pd.isna(market_cap) or market_cap <= 0:
+        warning = (
+            "시장 시가총액 데이터를 불러오지 못해 버핏 지수를 계산할 수 없습니다. "
+            "잠시 후 새로고침하거나 네트워크 연결을 확인하세요."
+        )
     _report_cache()["buffett"] = {
         "market_cap": market_cap,
         "gdp": gdp,
@@ -4311,19 +4351,33 @@ def render_buffett_indicator(region: str) -> None:
         "ratio": ratio,
         "recent_average": recent_average,
         "market_label": market_label,
+        "cap_source": cap_source,
+        "gdp_source": gdp_source,
+        "warning": warning,
     }
 
     st.subheader("시장 전체 밸류에이션 — 버핏 지수")
+    if warning:
+        st.warning(warning)
+        return
+
+    cap_label = market_label
+    if cap_source == "snapshot":
+        cap_label = f"{market_label} · 내장 스냅샷"
+        st.info(
+            "실시간 시가총액을 불러오지 못해 내장 스냅샷의 시가총액 합계를 "
+            "사용했습니다."
+        )
     columns = st.columns(3)
     with columns[0]:
         render_metric_card(
-            "시장 시가총액", fmt_market_cap(market_cap), note=market_label
+            "시장 시가총액", fmt_market_cap(market_cap), note=cap_label
         )
     with columns[1]:
         render_metric_card(
             f"명목 GDP ({gdp_year})" if gdp_year else "명목 GDP",
             fmt_market_cap(gdp),
-            note="World Bank 연간",
+            note=gdp_source,
         )
     with columns[2]:
         render_metric_card(
@@ -4888,6 +4942,10 @@ def render_dashboard(bundle: ds.StockBundle) -> None:
         data = _report_cache().get("buffett") or {}
         if not data:
             return "<p class='meta'>버핏 지수 데이터를 불러오지 못했습니다.</p>"
+        if data.get("warning"):
+            return (
+                f"<p class='meta'>{html.escape(str(data.get('warning')))}</p>"
+            )
         ratio = float(data.get("ratio", float("nan")))
         recent_average = float(data.get("recent_average", float("nan")))
         metrics = _report_metrics(
@@ -4912,20 +4970,26 @@ def render_dashboard(bundle: ds.StockBundle) -> None:
                 ),
             ]
         )
+        region = _buffett_region(profile.market)
         chart = _report_chart(
-            _cached_chart(
-                "buffett_history_US"
-                if str(profile.market).upper() == "US"
-                else "buffett_history_KR"
-            ),
+            _cached_chart(f"buffett_history_{region}"),
             "World Bank 연간 시계열 · 주황 다이아몬드는 현재 앱 산식",
         )
-        note = _report_caption(
+        notes = [
             f"{data.get('market_label', '')} 시가총액 ÷ 명목 GDP. "
             "100%를 넘으면 시장 규모가 GDP보다 큽니다. "
             "국가별 이익 구조·금리·상장 구조에 따라 적정 수준이 달라 "
             "절대 기준으로 쓰지 마세요."
-        )
+        ]
+        if data.get("cap_source") == "snapshot":
+            notes.append(
+                "실시간 시가총액을 불러오지 못해 내장 스냅샷의 시가총액 합계를 사용했습니다."
+            )
+        if "스냅샷" in str(data.get("gdp_source", "")):
+            notes.append(
+                "명목 GDP는 World Bank 조회 실패로 내장 스냅샷 값을 사용했습니다."
+            )
+        note = "".join(_report_caption(text) for text in notes)
         return metrics + chart + note
 
     def _dashboard_pegr() -> str:
