@@ -1,27 +1,25 @@
-"""한국 주식 재무정보 + 밸류에이션 대시보드.
+"""Stock Valuation Streamlit entrypoint.
 
-실행:
-    streamlit run main.py
-
-데이터: FinanceDataReader(주가/종목), Naver Finance(투자지표/컨센서스),
-        Yahoo Finance(상세 재무제표)
+Responsibilities kept in this file:
+- st.set_page_config and global metric CSS hook
+- @st.cache_data loader wrappers (all data caching lives here)
+- main() page routing
 """
 
 from __future__ import annotations
 
-from dataclasses import replace
 from concurrent.futures import ThreadPoolExecutor
-import html
-import re
 
-import numpy as np
 import pandas as pd
-import plotly.graph_objects as go
-from plotly.offline import get_plotlyjs
 import streamlit as st
-from ui.pages.valuation import render_valuation
-from ui.pages.technical_analysis import render_chart_analysis
+
+import data_sources as ds
+from ui.components import Loaders, _render_footer, get_bundle, render_sidebar
+from ui.formatting import apply_metric_css
+from ui.pages.company_overview import render_company_overview
 from ui.pages.dashboard import render_dashboard
+from ui.pages.financials import render_financials
+from ui.pages.methodology import render_methodology
 from ui.pages.screener import (
     _screen_kr_row,
     _screen_us_basic,
@@ -29,212 +27,11 @@ from ui.pages.screener import (
     _screen_us_row,
     render_screener,
 )
-from ui.pages.financials import render_financials
-from ui.pages.company_overview import render_company_overview
-from ui.pages.methodology import render_methodology
-from ui.components import (
-    Loaders,
-    _buffett_region,
-    _render_footer,
-    get_bundle,
-    render_buffett_indicator,
-    render_sidebar,
-)
-from ui.defaults import (
-    CURRENT_YEAR,
-    ALTERNATIVE_HELP,
-    BIOTECH_KEYWORDS,
-    CYCLICAL_KEYWORDS,
-    EV_ALT_REASONS,
-    FINANCIAL_KEYWORDS,
-    PBR_ALT_REASONS,
-    PER_ALT_REASONS,
-    REIT_KEYWORDS,
-    SECTOR_EBITDA_BANDS,
-    _annual_growth_points,
-    _clip,
-    _ebitda_series,
-    _latest,
-    _latest_any,
-    _naver_actual,
-    _naver_consensus_value,
-    _series,
-    _status_multiple,
-    alternative_multiples,
-    classify_industry,
-    compute_defaults,
-    compute_pegr,
-    ddm_reference,
-    default_dcf_inputs,
-    default_ev_inputs,
-    default_rim_inputs,
-    ebitda_cycle_default,
-    ebitda_volatility,
-    forward_metrics,
-    tangible_equity,
-)
-from ui.report_builder import (
-    _report_table,
-    _report_metrics,
-    _chart_cache,
-    _report_cache,
-    _show_chart,
-    _cached_chart,
-    _report_chart,
-    _report_caption,
-    _report_note,
-    _report_sensitivity,
-    _report_document,
-    _render_report_ui,
-)
-from ui.technical import (
-    _rsi,
-    _obv,
-    _mfi,
-    _mfi_zone,
-    _fmt_shares,
-    _net_buy_streak,
-    _last_cross,
-    _ma_alignment,
-    _rsi_zone,
-    _band_zone,
-    _atr,
-    _pivot_points,
-    _cluster_zones,
-    _best_trendline,
-    _trendline_value,
-    _technical_buy_zone,
-    _technical_level_data,
-    _render_buy_zone,
-)
-from ui.formatting import (
-    _currency,
-    _set_currency,
-    _usd,
-    unit_label,
-    unit_scale,
-    fmt_eok,
-    fmt_won,
-    fmt_price,
-    price_number_format,
-    fmt_market_cap,
-    fmt_pct,
-    fmt_multiple,
-    _upside_color,
-    _recommendation_color,
-    metric_color_style,
-    _heat_color,
-    render_metric_card,
-)
-
-import data_sources as ds
-import valuation as val
+from ui.pages.technical_analysis import render_chart_analysis
+from ui.pages.valuation import render_valuation
 
 st.set_page_config(page_title="Stock Valuation", page_icon="📈", layout="wide")
-
-# Match native metric typography to the custom Buffett/PEGR cards and let long
-# values wrap instead of being clipped in narrow columns.
-st.markdown(
-    """
-    <style>
-    [data-testid="stMetricValue"] {
-        font-size: 1.75rem;
-        line-height: 1.25;
-        overflow: visible;
-        white-space: normal;
-        overflow-wrap: anywhere;
-    }
-    [data-testid="stMetricValue"] > div {
-        overflow: visible !important;
-        white-space: normal !important;
-        text-overflow: clip !important;
-        overflow-wrap: anywhere;
-    }
-    [data-testid="stMetricValue"] p {
-        white-space: normal !important;
-        overflow-wrap: anywhere;
-    }
-    [data-testid="stMetricLabel"] {
-        font-size: 0.82rem;
-    }
-    </style>
-    """,
-    unsafe_allow_html=True,
-)
-
-
-
-# ---------------------------------------------------------------------------
-# Formatting helpers
-# ---------------------------------------------------------------------------
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-# Charts rendered on the current page are kept in session state so the report
-# builder can reuse the exact same figures instead of re-implementing charts.
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+apply_metric_css()
 
 
 # ---------------------------------------------------------------------------
@@ -247,14 +44,17 @@ def load_listing(region: str = "KR") -> pd.DataFrame:
     return ds.get_krx_listing()
 
 
+
 @st.cache_data(ttl=86400, show_spinner=False)
 def load_nominal_gdp(region: str) -> tuple[float, int]:
     return ds.fetch_nominal_gdp(region)
 
 
+
 @st.cache_data(ttl=86400, show_spinner=False)
 def load_buffett_history(region: str) -> pd.DataFrame:
     return ds.fetch_buffett_history(region)
+
 
 
 @st.cache_data(ttl=3600, show_spinner="재무 데이터를 불러오는 중입니다...")
@@ -281,164 +81,6 @@ def load_bundle(
         industry=industry,
         reuters_code=reuters_code,
     )
-
-
-# ---------------------------------------------------------------------------
-# Data extraction helpers
-# ---------------------------------------------------------------------------
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-# ---------------------------------------------------------------------------
-# Statement tables
-# ---------------------------------------------------------------------------
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-# ---------------------------------------------------------------------------
-# UI components
-# ---------------------------------------------------------------------------
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-# ---------------------------------------------------------------------------
-# Pages
-# ---------------------------------------------------------------------------
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-# ---------------------------------------------------------------------------
-# Methodology
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# Main
-# ---------------------------------------------------------------------------
-
-
-
-
-
-
-
-
-
-
-
 
 
 
@@ -470,6 +112,7 @@ def load_us_screening_basics(size: int = 150) -> pd.DataFrame:
     return frame
 
 
+
 @st.cache_data(ttl=86400, show_spinner=False)
 def load_us_screening_details(
     entries: tuple[tuple[str, float, float], ...]
@@ -488,6 +131,7 @@ def load_us_screening_details(
         if column in frame.columns:
             frame[column] = pd.to_numeric(frame[column], errors="coerce")
     return frame
+
 
 
 @st.cache_data(ttl=3600, show_spinner="상위 종목 지표를 불러오는 중입니다...")
@@ -529,14 +173,10 @@ def load_screening_data(region: str, universe_size: int) -> pd.DataFrame:
 
 
 
-
-
-
-
-
 @st.cache_data(ttl=3600, show_spinner=False)
 def load_investor_flow(code: str) -> pd.DataFrame:
     return ds.fetch_naver_investor_flow(code)
+
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -548,6 +188,7 @@ def load_company_overview(region: str, reuters_code: str) -> dict:
     return {}
 
 
+
 @st.cache_data(ttl=3600, show_spinner=False)
 def load_company_consensus(region: str, code: str, reuters_code: str) -> dict:
     if region == "US" and reuters_code:
@@ -555,14 +196,9 @@ def load_company_consensus(region: str, code: str, reuters_code: str) -> dict:
     return ds.fetch_naver_domestic_consensus(code)
 
 
-
-
-
-
-
-
-
-
+# ---------------------------------------------------------------------------
+# Main routing
+# ---------------------------------------------------------------------------
 def main() -> None:
     loaders = Loaders(
         listing=load_listing,
@@ -620,6 +256,7 @@ def main() -> None:
     elif page == "밸류에이션":
         render_valuation(bundle)
     _render_footer()
+
 
 
 if __name__ == "__main__":

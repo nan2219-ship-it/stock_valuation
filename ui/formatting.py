@@ -7,6 +7,37 @@ import pandas as pd
 import streamlit as st
 
 
+def apply_metric_css() -> None:
+    """Match native metric typography to the custom metric cards and allow wrapping."""
+    st.markdown(
+        """
+        <style>
+        [data-testid="stMetricValue"] {
+            font-size: 1.75rem;
+            line-height: 1.25;
+            overflow: visible;
+            white-space: normal;
+            overflow-wrap: anywhere;
+        }
+        [data-testid="stMetricValue"] > div {
+            overflow: visible !important;
+            white-space: normal !important;
+            text-overflow: clip !important;
+            overflow-wrap: anywhere;
+        }
+        [data-testid="stMetricValue"] p {
+            white-space: normal !important;
+            overflow-wrap: anywhere;
+        }
+        [data-testid="stMetricLabel"] {
+            font-size: 0.82rem;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
 def _currency() -> str:
     return st.session_state.get("_currency", "KRW")
 
