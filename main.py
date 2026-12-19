@@ -19,6 +19,25 @@ import pandas as pd
 import plotly.graph_objects as go
 from plotly.offline import get_plotlyjs
 import streamlit as st
+from ui.formatting import (
+    _currency,
+    _set_currency,
+    _usd,
+    unit_label,
+    unit_scale,
+    fmt_eok,
+    fmt_won,
+    fmt_price,
+    price_number_format,
+    fmt_market_cap,
+    fmt_pct,
+    fmt_multiple,
+    _upside_color,
+    _recommendation_color,
+    metric_color_style,
+    _heat_color,
+    render_metric_card,
+)
 
 import data_sources as ds
 import valuation as val
@@ -61,114 +80,34 @@ CURRENT_YEAR = pd.Timestamp.today().year
 # ---------------------------------------------------------------------------
 # Formatting helpers
 # ---------------------------------------------------------------------------
-def _currency() -> str:
-    return st.session_state.get("_currency", "KRW")
 
 
-def _set_currency(currency: str | None) -> None:
-    st.session_state["_currency"] = (
-        "USD" if str(currency or "").upper() == "USD" else "KRW"
-    )
 
 
-def _usd() -> bool:
-    return _currency() == "USD"
 
 
-def unit_label() -> str:
-    return "백만 달러" if _usd() else "억원"
 
 
-def unit_scale() -> float:
-    return 1e6 if _usd() else 1e8
 
 
-def fmt_eok(value: float, digits: int = 0) -> str:
-    if value is None or pd.isna(value):
-        return "-"
-    if _usd():
-        if abs(value) >= 1e12:
-            return f"${value / 1e12:,.2f}T"
-        if abs(value) >= 1e9:
-            return f"${value / 1e9:,.2f}B"
-        return f"${value / 1e6:,.1f}M"
-    return f"{value / 1e8:,.{digits}f}억원"
 
 
-def fmt_won(value: float) -> str:
-    if value is None or pd.isna(value):
-        return "-"
-    if _usd():
-        return f"${value:,.2f}"
-    return f"{value:,.0f}원"
 
 
-def fmt_price(value: float) -> str:
-    return fmt_won(value)
 
 
-def price_number_format() -> str:
-    return "{:,.2f}" if _usd() else "{:,.0f}"
 
 
-def fmt_market_cap(value: float) -> str:
-    if value is None or pd.isna(value):
-        return "-"
-    if _usd():
-        if abs(value) >= 1e12:
-            return f"${value / 1e12:,.2f}T"
-        if abs(value) >= 1e9:
-            return f"${value / 1e9:,.1f}B"
-        return f"${value / 1e6:,.1f}M"
-    if abs(value) >= 1e12:
-        return f"{value / 1e12:,.1f}조원"
-    return f"{value / 1e8:,.0f}억원"
 
 
-def fmt_pct(value: float, digits: int = 1, signed: bool = False) -> str:
-    if value is None or pd.isna(value):
-        return "-"
-    sign = "+" if signed else ""
-    return f"{value * 100:{sign}.{digits}f}%"
 
 
-def fmt_multiple(value: float, digits: int = 1) -> str:
-    if value is None or pd.isna(value):
-        return "-"
-    return f"{value:,.{digits}f}배"
 
 
-def _upside_color(value: float) -> str:
-    """Red for downside, gray for 0-10%, green for 10%+ upside."""
-    if value is None or pd.isna(value):
-        return "#6B7280"
-    if value < 0:
-        return "#DC2626"
-    if value < 0.10:
-        return "#6B7280"
-    if value < 0.20:
-        return "#16A34A"
-    return "#15803D"
 
 
-def _recommendation_color(score: float) -> str:
-    """Color a 1-5 recommendation score from sell (red) to buy (green)."""
-    if score is None or pd.isna(score):
-        return "#6B7280"
-    if score <= 2.5:
-        return "#DC2626"
-    if score <= 3.5:
-        return "#6B7280"
-    if score <= 4.5:
-        return "#16A34A"
-    return "#15803D"
 
 
-def metric_color_style(key: str, color: str) -> str:
-    return (
-        f"<style>.st-key-{key} [data-testid='stMetricValue'] "
-        f"{{ color: {color} !important; }}</style>"
-    )
 
 
 def _report_table(frame: pd.DataFrame | None) -> str:
@@ -352,52 +291,8 @@ def _render_report_ui(
         )
 
 
-def _heat_color(value: float, baseline: float, span: float) -> str:
-    """Blue below the baseline, black at it, red above it."""
-    if (
-        value is None
-        or baseline is None
-        or pd.isna(value)
-        or pd.isna(baseline)
-        or not span
-        or span <= 0
-    ):
-        return "#111827"
-    offset = max(-1.0, min(1.0, (float(value) - float(baseline)) / float(span)))
-    if offset < 0:
-        start, end, weight = (17, 24, 39), (29, 78, 216), -offset
-    else:
-        start, end, weight = (17, 24, 39), (185, 28, 28), offset
-    red, green, blue = (
-        round(start[i] + (end[i] - start[i]) * weight) for i in range(3)
-    )
-    return f"#{red:02x}{green:02x}{blue:02x}"
 
 
-def render_metric_card(
-    label: str,
-    value: str,
-    color: str = "#111827",
-    note: str = "",
-    accent: bool = False,
-) -> None:
-    """Metric-style card whose value can be tinted by a valuation heat color."""
-    border = color if accent else "#e5e7eb"
-    width = "2px" if accent else "1px"
-    st.markdown(
-        f"""
-        <div style="border:{width} solid {border}; border-radius:0.65rem;
-                    padding:0.85rem 1rem; background:#ffffff; min-height:96px;">
-          <div style="font-size:0.82rem; color:#6b7280;">{html.escape(label)}</div>
-          <div style="font-size:1.75rem; font-weight:700; color:{color};
-                      line-height:1.25; margin-top:0.2rem;">{html.escape(value)}</div>
-          <div style="font-size:0.72rem; color:#9ca3af; margin-top:0.25rem;">
-            {html.escape(note)}
-          </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
 
 
 def render_scenario_chart(
