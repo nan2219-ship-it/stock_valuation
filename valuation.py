@@ -1,7 +1,8 @@
 """Valuation models: DCF (FCFF), RIM and EV/EBITDA.
 
-Every function is pure and works with KRW amounts.  The Streamlit layer is
-responsible for converting user inputs (억원, %, 백만주) into these units.
+Every function is pure and unit-agnostic: inputs and outputs use the currency
+units supplied by the caller (KRW for Korean stocks, USD for US stocks). The
+Streamlit layer is responsible for converting user inputs into those units.
 """
 
 from __future__ import annotations

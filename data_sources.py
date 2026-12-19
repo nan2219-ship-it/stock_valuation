@@ -1,12 +1,17 @@
-"""Data access layer for the Korean stock valuation tool.
+"""Data access layer for the Korean/US stock valuation tool.
 
 Sources
 -------
 * FinanceDataReader : KRX 종목 목록, 현재가/시가총액/상장주식수, 주가 시계열
-* Naver Finance    : PER/PBR/EPS/BPS/배당, 연간·분기 실적 요약 및 컨센서스
-* Yahoo Finance    : 연간·분기 상세 재무제표(손익/재무상태/현금흐름)
+* Naver Finance    : PER/PBR/EPS/BPS/배당, 실적 요약, 컨센서스, 수급, 미국 월드스톡
+* FnGuide (via Naver) : 컨센서스, PER/PBR 밴드, 한국 기업 개요
+* Yahoo Finance    : 연간·분기 상세 재무제표, 시세, 컨센서스, TTM EPS
+* World Bank       : 명목 GDP, 시가총액/GDP 연간 이력 (버핏 지수)
+* Wikipedia        : S&P500 구성종목
+* Bundled snapshots: data/*.csv (목록·폴백용)
 
-All monetary values returned by this module are in KRW unless noted otherwise.
+Monetary values use each market's native currency: KRW for Korean stocks and
+USD for US stocks unless noted otherwise.
 """
 
 from __future__ import annotations
