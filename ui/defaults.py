@@ -272,6 +272,14 @@ def _series(df: pd.DataFrame | None, column: str) -> pd.Series:
     return pd.to_numeric(df[column], errors="coerce")
 
 
+def yoy(df: pd.DataFrame | None, column: str) -> float:
+    """Return latest year-over-year growth rate for `column`."""
+    series = _series(df, column).dropna().sort_index()
+    if len(series) < 2 or series.iloc[-2] == 0:
+        return float("nan")
+    return float(series.iloc[-1] / series.iloc[-2] - 1)
+
+
 
 def _ebitda_series(frame: pd.DataFrame | None) -> pd.Series:
     """EBITDA series, falling back to OperatingIncome + D&A when Yahoo omits it."""

@@ -9,6 +9,7 @@ Responsibilities kept in this file:
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import logging
 
 import pandas as pd
 import streamlit as st
@@ -32,6 +33,26 @@ from ui.pages.valuation import render_valuation
 
 st.set_page_config(page_title="Stock Valuation", page_icon="📈", layout="wide")
 apply_metric_css()
+
+logger = logging.getLogger(__name__)
+BUNDLE_CACHE_VERSION = "2026-12-05"
+
+
+def _run_screening_pool(items: list, worker, label: str) -> tuple[list[dict], int]:
+    """Run screening fetchers in a thread pool, logging and counting failures."""
+
+    def _safe(item):
+        try:
+            return worker(item), False
+        except Exception as exc:
+            logger.warning("%s screening fetch failed: %s", label, exc)
+            return None, True
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        mapped = list(pool.map(_safe, items))
+    results = [res for res, failed in mapped if not failed and res]
+    failed_count = sum(1 for _, failed in mapped if failed)
+    return results, failed_count
 
 
 # ---------------------------------------------------------------------------
@@ -68,7 +89,7 @@ def load_bundle(
     peers: tuple[str, ...] = (),
     industry: str = "",
     reuters_code: str = "",
-    cache_version: str = "2026-12-05",
+    cache_version: str = BUNDLE_CACHE_VERSION,
 ) -> ds.StockBundle:
     return ds.build_bundle(
         code,
@@ -96,16 +117,9 @@ def load_us_screening_basics(size: int = 150) -> pd.DataFrame:
         .head(size)
     )
     rows = [row for _, row in listing.iterrows()]
-
-    def _safe(row: pd.Series):
-        try:
-            return _screen_us_basic(row)
-        except Exception:
-            return None
-
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        results = list(pool.map(_safe, rows))
-    frame = pd.DataFrame([item for item in results if item])
+    results, failed_count = _run_screening_pool(rows, _screen_us_basic, "US basic")
+    frame = pd.DataFrame(results)
+    frame.attrs["failed_count"] = failed_count
     for column in ("MarketCap", "PER", "PBR", "DividendYield", "Shares"):
         if column in frame.columns:
             frame[column] = pd.to_numeric(frame[column], errors="coerce")
@@ -117,16 +131,13 @@ def load_us_screening_basics(size: int = 150) -> pd.DataFrame:
 def load_us_screening_details(
     entries: tuple[tuple[str, float, float], ...]
 ) -> pd.DataFrame:
-    def _safe(entry: tuple[str, float, float]):
-        code, shares, per = entry
-        try:
-            return _screen_us_detail(code, shares, per)
-        except Exception:
-            return None
-
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        results = list(pool.map(_safe, entries))
-    frame = pd.DataFrame([item for item in results if item])
+    results, failed_count = _run_screening_pool(
+        list(entries),
+        lambda entry: _screen_us_detail(entry[0], entry[1], entry[2]),
+        "US detail",
+    )
+    frame = pd.DataFrame(results)
+    frame.attrs["failed_count"] = failed_count
     for column in ("ROE", "OpMargin", "DebtRatio", "PEG", "EPSGrowth"):
         if column in frame.columns:
             frame[column] = pd.to_numeric(frame[column], errors="coerce")
@@ -147,16 +158,9 @@ def load_screening_data(region: str, universe_size: int) -> pd.DataFrame:
     )
     rows = [row for _, row in listing.iterrows()]
     fetch = _screen_us_row if region == "US" else _screen_kr_row
-
-    def _safe(row: pd.Series):
-        try:
-            return fetch(row)
-        except Exception:
-            return None
-
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        results = list(pool.map(_safe, rows))
-    frame = pd.DataFrame([item for item in results if item])
+    results, failed_count = _run_screening_pool(rows, fetch, f"{region} screening")
+    frame = pd.DataFrame(results)
+    frame.attrs["failed_count"] = failed_count
     for column in (
         "MarketCap",
         "PER",

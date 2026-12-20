@@ -184,17 +184,24 @@ def _render_report_ui(
         if not selected:
             st.info("저장할 항목을 하나 이상 선택하세요.")
             return
-        sections: list[tuple[str, str]] = []
-        for spec in selected:
-            try:
-                content = spec["builder"]()  # type: ignore[operator]
-            except Exception as exc:
-                content = f"<p class='meta'>생성 오류: {html.escape(str(exc))}</p>"
-            sections.append((str(spec["label"]), str(content)))
-        document = _report_document(title, subtitle, sections)
+
+        selected_specs = list(selected)
+
+        def _build_html_bytes() -> bytes:
+            sections: list[tuple[str, str]] = []
+            for spec in selected_specs:
+                try:
+                    content = spec["builder"]()  # type: ignore[operator]
+                except Exception as exc:
+                    content = (
+                        f"<p class='meta'>생성 오류: {html.escape(str(exc))}</p>"
+                    )
+                sections.append((str(spec["label"]), str(content)))
+            return _report_document(title, subtitle, sections).encode("utf-8")
+
         st.download_button(
             "HTML 다운로드",
-            document.encode("utf-8"),
+            data=_build_html_bytes,
             file_name=f"{prefix}_report_{pd.Timestamp.now():%Y%m%d_%H%M}.html",
             mime="text/html",
             key=f"download_{prefix}",

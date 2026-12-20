@@ -34,6 +34,11 @@ def _clear_selection() -> None:
         st.session_state.pop(key, None)
 
 
+def _open_company_overview() -> None:
+    """Navigate to the company overview page."""
+    st.session_state["page"] = "기업 개요"
+
+
 
 def render_sidebar(loaders: Loaders) -> tuple[str, str, str] | None:
     st.sidebar.title("📈 Stock Valuation")

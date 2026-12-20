@@ -45,11 +45,6 @@ def _recommendation_label(score: float) -> str:
 
 
 
-def _open_company_overview() -> None:
-    st.session_state["page"] = "기업 개요"
-
-
-
 def render_company_overview(bundle: ds.StockBundle, loaders: Loaders) -> None:
     profile = bundle.profile
     _set_currency(profile.currency)

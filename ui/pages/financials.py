@@ -6,8 +6,15 @@ import pandas as pd
 import streamlit as st
 
 import data_sources as ds
-from ..defaults import CURRENT_YEAR, _latest, _latest_any, _series, compute_defaults
-from ..formatting import _set_currency, fmt_eok, fmt_pct, unit_label, unit_scale
+from ..defaults import CURRENT_YEAR, _latest, _latest_any, _series, compute_defaults, yoy
+from ..formatting import (
+    _set_currency,
+    fmt_eok,
+    fmt_pct,
+    naver_display,
+    unit_label,
+    unit_scale,
+)
 
 
 INCOME_ROWS = [
@@ -138,60 +145,6 @@ def format_ratio_table(table: pd.DataFrame) -> pd.DataFrame:
             else:
                 display.loc[label, column] = f"{value * 100:.2f}%"
     return display
-
-
-
-NAVER_UNITS = {
-    "매출액": "매출액(억원)",
-    "영업이익": "영업이익(억원)",
-    "당기순이익": "당기순이익(억원)",
-    "지배주주순이익": "지배주주순이익(억원)",
-    "비지배주주순이익": "비지배주주순이익(억원)",
-}
-
-
-
-NAVER_PERCENT = {"영업이익률", "순이익률", "ROE", "부채비율", "당좌비율", "유보율"}
-
-
-
-NAVER_MULTIPLE = {"PER", "PBR"}
-
-
-
-NAVER_WON = {"EPS", "BPS", "주당배당금"}
-
-
-
-def naver_display(df: pd.DataFrame, consensus: set[str]) -> pd.DataFrame:
-    if df is None or df.empty:
-        return pd.DataFrame()
-    labels = [NAVER_UNITS.get(item, item) for item in df.index]
-    columns = [f"{column}{' (E)' if column in consensus else ''}" for column in df.columns]
-    display = pd.DataFrame(index=labels, columns=columns, dtype=object)
-    for item, label in zip(df.index, labels):
-        for column, display_column in zip(df.columns, columns):
-            value = df.loc[item, column]
-            if pd.isna(value):
-                text = "-"
-            elif item in NAVER_PERCENT:
-                text = f"{value:.2f}%"
-            elif item in NAVER_MULTIPLE:
-                text = f"{value:.2f}배"
-            elif item in NAVER_WON:
-                text = f"{value:,.0f}원"
-            else:
-                text = f"{value:,.0f}"
-            display.loc[label, display_column] = text
-    return display
-
-
-
-def yoy(df: pd.DataFrame | None, column: str) -> float:
-    series = _series(df, column).dropna().sort_index()
-    if len(series) < 2 or series.iloc[-2] == 0:
-        return float("nan")
-    return float(series.iloc[-1] / series.iloc[-2] - 1)
 
 
 

@@ -10,7 +10,7 @@ import streamlit as st
 
 import data_sources as ds
 import valuation as val
-from ..components import Loaders, _buffett_region, render_buffett_indicator
+from ..components import Loaders, _buffett_region, _open_company_overview, render_buffett_indicator
 from ..defaults import (
     ALTERNATIVE_HELP,
     EV_ALT_REASONS,
@@ -27,6 +27,7 @@ from ..defaults import (
     default_ev_inputs,
     default_rim_inputs,
     forward_metrics,
+    yoy,
 )
 from ..formatting import (
     _heat_color,
@@ -37,6 +38,7 @@ from ..formatting import (
     fmt_multiple,
     fmt_pct,
     fmt_price,
+    naver_display,
     render_metric_card,
 )
 from ..report_builder import (
@@ -50,8 +52,6 @@ from ..report_builder import (
     _report_table,
     _show_chart,
 )
-from .company_overview import _open_company_overview
-from .financials import naver_display, yoy
 
 
 def render_alternative_metrics(
