@@ -72,6 +72,63 @@ class TestDCF(unittest.TestCase):
         self.assertTrue(any("음수" in w for w in res.warnings))
         self.assertLess(res.value_per_share, 0.0)
 
+    def test_dcf_terminal_reinvestment_normalization_and_warning(self) -> None:
+        # High growth CapEx > D&A: normalizing TV raises terminal value
+        raw_high = val.run_dcf(
+            self._base_inputs(da_pct=0.05, capex_pct=0.12, normalize_terminal_reinvestment=False)
+        )
+        norm_high = val.run_dcf(
+            self._base_inputs(da_pct=0.05, capex_pct=0.12, normalize_terminal_reinvestment=True)
+        )
+        self.assertAlmostEqual(raw_high.pv_fcff, norm_high.pv_fcff, places=6)
+        self.assertGreater(norm_high.terminal_value, raw_high.terminal_value)
+
+        last_row = norm_high.projection.iloc[-1]
+        expected_tv_fcff = float(last_row["NOPAT"]) - float(last_row["순운전자본 증가"])
+        expected_tv = expected_tv_fcff * 1.02 / (0.09 - 0.02)
+        self.assertAlmostEqual(norm_high.terminal_value, expected_tv, places=6)
+
+        # CapEx < D&A with positive terminal growth emits warning unless normalized
+        raw_low = val.run_dcf(
+            self._base_inputs(da_pct=0.08, capex_pct=0.03, normalize_terminal_reinvestment=False)
+        )
+        self.assertTrue(any("과대평가" in w for w in raw_low.warnings))
+        norm_low = val.run_dcf(
+            self._base_inputs(da_pct=0.08, capex_pct=0.03, normalize_terminal_reinvestment=True)
+        )
+        self.assertFalse(any("과대평가" in w for w in norm_low.warnings))
+
+    def test_dcf_post_consensus_growth_fade(self) -> None:
+        # 5-year forecast with consensus revenues for years 1-3 (2026E-2028E):
+        # years 4-5 (2029E-2030E) should fade smoothly from growth_start to terminal_growth.
+        res = val.run_dcf(
+            self._base_inputs(
+                years=5,
+                base_year=2026,
+                growth_start=0.08,
+                terminal_growth=0.02,
+                consensus_revenues={2026: 1_100.0, 2027: 1_210.0, 2028: 1_331.0},
+            )
+        )
+        growths = list(res.projection["매출성장률"])
+        self.assertAlmostEqual(growths[3], 0.08, places=6)
+        self.assertAlmostEqual(growths[4], 0.02, places=6)
+
+    def test_dcf_mid_year_convention(self) -> None:
+        end_year = val.run_dcf(self._base_inputs(mid_year=False))
+        mid_year = val.run_dcf(self._base_inputs(mid_year=True))
+        factor = (1 + 0.09) ** 0.5
+        self.assertAlmostEqual(mid_year.pv_fcff, end_year.pv_fcff * factor, places=6)
+        self.assertAlmostEqual(mid_year.pv_terminal, end_year.pv_terminal * factor, places=6)
+        self.assertAlmostEqual(mid_year.enterprise_value, end_year.enterprise_value * factor, places=6)
+
+    def test_dcf_minority_interest_deduction(self) -> None:
+        base = val.run_dcf(self._base_inputs(minority_interest=0.0))
+        with_mi = val.run_dcf(self._base_inputs(minority_interest=250.0))
+        self.assertAlmostEqual(with_mi.enterprise_value, base.enterprise_value, places=6)
+        self.assertAlmostEqual(with_mi.equity_value, base.equity_value - 250.0, places=6)
+        self.assertAlmostEqual(with_mi.value_per_share, (base.equity_value - 250.0) / 100.0, places=6)
+
     def test_dcf_sensitivity_grid_and_nan_mask(self) -> None:
         grid = val.dcf_sensitivity(
             self._base_inputs(),

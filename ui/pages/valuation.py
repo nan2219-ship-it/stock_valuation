@@ -6,7 +6,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 import data_sources as ds
-from ..defaults import compute_defaults
+from ..defaults import compute_defaults, industry_label
 from ..formatting import _set_currency, _usd, fmt_price
 from ..report_builder import _chart_cache, _report_cache, _show_chart
 from .valuation_tabs.dcf import render_dcf_tab
@@ -61,7 +61,12 @@ def render_valuation(bundle: ds.StockBundle) -> None:
     defaults = compute_defaults(bundle)
 
     st.title("🧮 밸류에이션")
-    st.caption(f"{profile.name} ({profile.code}) · 현재가 {fmt_price(profile.price)}")
+    industry_text = profile.industry.strip() if profile.industry else "업종 정보 없음"
+    sector_text = industry_label(profile.industry)
+    st.caption(
+        f"{profile.name} ({profile.code}) · 현재가 {fmt_price(profile.price)} · "
+        f"업종: {industry_text} ({sector_text})"
+    )
 
     if defaults["shares"] is None or pd.isna(defaults["shares"]) or defaults["shares"] <= 0:
         st.error("발행주식수를 확인할 수 없어 밸류에이션을 계산할 수 없습니다.")

@@ -15,6 +15,7 @@ from ...defaults import (
     classify_industry,
     ebitda_cycle_default,
     ebitda_volatility,
+    industry_label,
 )
 from ...formatting import (
     _upside_color,
@@ -110,6 +111,7 @@ def render_dcf_tab(
             help="첫 예측연도 매출입니다. 당해년도 컨센서스가 기본값입니다.",
         )
         if not manual_mode:
+            margin_basis = defaults.get("normalized_margin_basis", "최근 3년 중앙값")
             ebit_margin_pct = st.number_input(
                 "정상화 영업이익률 (%)",
                 min_value=-100.0,
@@ -119,9 +121,26 @@ def render_dcf_tab(
                 ),
                 step=0.5,
                 key=f"dcf_margin_{code}",
-                help="예측 기간 말에 수렴할 장기 영업이익률입니다. 기본값은 최근 3년 "
-                "평균 영업이익률이며, 주식 유형별 가이드는 '정상화 마진' 탭을 참고하세요.",
+                help=f"예측 기간 말에 수렴할 장기 영업이익률입니다. 기본값은 {margin_basis}이며, "
+                "주식 유형별 가이드는 '정상화 마진' 탭을 참고하세요.",
             )
+            ref_parts = [
+                f"3년 평균 {fmt_pct(defaults.get('normalized_margin_3y_mean', float('nan')))}",
+                f"5년 중앙값 {fmt_pct(defaults.get('normalized_margin_5y_median', float('nan')))}",
+            ]
+            if pd.notna(consensus_margin):
+                ref_parts.append(f"컨센서스 {fmt_pct(consensus_margin)}")
+            ind_name = profile.industry.strip() if profile.industry else "미분류"
+            ind_group = industry_label(profile.industry)
+            st.caption(
+                f"업종: {ind_name} ({ind_group}) · 기준: {margin_basis} · 참고: "
+                + " · ".join(ref_parts)
+            )
+            if ebit_margin_pct <= 0:
+                st.warning(
+                    "정상화 영업이익률이 0% 이하입니다. 턴어라운드·적자 기업은 "
+                    "컨센서스 마진이나 목표 마진을 직접 입력해 검토하세요."
+                )
         else:
             ebit_margin_pct = float(
                 np.clip(defaults["normalized_margin"] * 100, -100, 100)
@@ -226,9 +245,28 @@ def render_dcf_tab(
             step=0.1,
             key=f"dcf_tg_{code}",
         )
+        normalize_terminal_reinvestment = st.checkbox(
+            "계속가치 CapEx = D&A 정규화",
+            value=True,
+            key=f"dcf_norm_tv_{code}",
+            help="영구 구간(계속가치)에서는 성장 투자가 종료되고 유지 투자만 발생한다고 보아 "
+            "설비투자(CapEx)가 감가상각비(D&A)와 같아지도록 정규화합니다.",
+        )
+        mid_year = st.checkbox(
+            "연중 할인 적용 (Mid-Year)",
+            value=True,
+            key=f"dcf_mid_year_{code}",
+            help="현금흐름이 연말이 아닌 연중 고르게 발생한다고 가정해 "
+            "각 연도 FCFF와 계속가치를 0.5년 앞당겨(t - 0.5) 할인합니다.",
+        )
+        minority_note = (
+            f", 비지배주주지분 {fmt_eok(defaults['minority_interest'])}"
+            if defaults.get("minority_interest", 0.0) > 0
+            else ""
+        )
         st.info(
             f"참고: 현재 시가총액 {fmt_market_cap(profile.market_cap)}, "
-            f"순차입금 {fmt_eok(defaults['net_debt'])}"
+            f"순차입금 {fmt_eok(defaults['net_debt'])}{minority_note}"
         )
 
     consensus_revenue = defaults.get("consensus_revenue", float("nan"))
@@ -265,8 +303,11 @@ def render_dcf_tab(
         wacc=wacc_pct / 100,
         terminal_growth=terminal_growth_pct / 100,
         net_debt=net_debt_eok * unit_scale(),
+        minority_interest=float(defaults.get("minority_interest", 0.0)),
         shares=shares_m * 1e6,
         base_year=defaults["base_year"],
+        normalize_terminal_reinvestment=normalize_terminal_reinvestment,
+        mid_year=mid_year,
         first_year_revenue=(
             first_revenue_eok * unit_scale() if first_revenue_eok > 0 else None
         ),

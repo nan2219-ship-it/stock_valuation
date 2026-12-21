@@ -118,6 +118,7 @@ YAHOO_FIELDS = [
     "LongTermDebt",
     "CurrentLiabilities",
     "TotalLiabilitiesNetMinorityInterest",
+    "MinorityInterest",
     "StockholdersEquity",
     "DilutedAverageShares",
     "BasicAverageShares",
@@ -1061,6 +1062,34 @@ def fetch_naver_us_financials(
 ) -> dict[str, float]:
     """Latest Naver worldstock financial snapshot, used only to fill Yahoo gaps."""
     return fetch_naver_us_data(reuters_code, period)[0]
+
+
+@lru_cache(maxsize=128)
+def fetch_kr_industry(code: str) -> str:
+    """Fetch Korean stock WICS/KRX industry label from FnGuide summary page."""
+    try:
+        response = requests.get(
+            "https://navercomp.wisereport.co.kr/v2/company/c1010001.aspx",
+            params={"cmp_cd": code},
+            headers={
+                **HEADERS,
+                "Referer": "https://stock.naver.com/",
+            },
+            timeout=TIMEOUT,
+        )
+        response.raise_for_status()
+        soup = BeautifulSoup(response.text, "html.parser")
+    except Exception:
+        return ""
+
+    fallback = ""
+    for el in soup.select("dt.line-left"):
+        text = re.sub(r"\s+", " ", el.get_text(" ", strip=True)).strip()
+        if text.startswith("WICS"):
+            return text.split(":", 1)[-1].strip()
+        if ":" in text and not fallback:
+            fallback = text.split(":", 1)[-1].strip()
+    return fallback
 
 
 @lru_cache(maxsize=64)
@@ -2167,6 +2196,8 @@ def build_bundle(
                 else:
                     consensus_estimates.append(estimate)
             consensus_estimates.sort(key=lambda item: int(item.get("year") or 0))
+        if not industry:
+            industry = fetch_kr_industry(code)
 
     profile = StockProfile(
         code=code,

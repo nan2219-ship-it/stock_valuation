@@ -50,6 +50,13 @@ class DCFInputs:
     # growth/margin path.
     consensus_revenues: dict[int, float] | None = None
     consensus_ebits: dict[int, float] | None = None
+    # When True, terminal value assumes steady-state reinvestment (CapEx = D&A),
+    # so terminal FCFF = NOPAT - delta_NWC instead of carrying over growth CapEx.
+    normalize_terminal_reinvestment: bool = True
+    # When True, apply mid-year convention (discount at t - 0.5 and TV at N - 0.5).
+    mid_year: bool = True
+    # Non-controlling (minority) interest deducted from EV to reach parent equity value.
+    minority_interest: float = 0.0
 
 
 @dataclass
@@ -139,10 +146,6 @@ def run_dcf(inp: DCFInputs) -> DCFResult:
                 )
             if any(pd.isna(value) for value in inp.manual_nwc):
                 raise ValueError("매뉴얼 순운전자본을 모두 입력하세요.")
-    else:
-        fade_growths = _growth_path(
-            inp.growth_start, inp.terminal_growth, max(inp.years - 1, 1)
-        )
 
     warnings: list[str] = []
     rows: list[dict[str, float | str]] = []
@@ -153,15 +156,20 @@ def run_dcf(inp: DCFInputs) -> DCFResult:
     )
     nwc_prev = inp.nwc_pct * revenue_prev
     fcff_last = 0.0
+    nopat_last = 0.0
+    delta_nwc_last = 0.0
     consensus_revenues = inp.consensus_revenues or {}
     consensus_ebits = inp.consensus_ebits or {}
     # Margin at each consensus year, used to fade smoothly from the last
     # consensus year to the normalized margin instead of jumping from year 1.
     consensus_margins_by_index: dict[int, float] = {}
+    rev_consensus_indices: list[int] = [1]
     if inp.base_year:
         for index in range(1, inp.years + 1):
             year = inp.base_year + index - 1
             year_revenue = consensus_revenues.get(year)
+            if year_revenue is not None and pd.notna(year_revenue) and year_revenue > 0:
+                rev_consensus_indices.append(index)
             year_ebit = consensus_ebits.get(year)
             if (
                 year_revenue is not None
@@ -173,6 +181,13 @@ def run_dcf(inp: DCFInputs) -> DCFResult:
                 consensus_margins_by_index[index] = float(year_ebit) / float(
                     year_revenue
                 )
+    last_rev_consensus_index = max(rev_consensus_indices)
+    if not manual:
+        fade_growths = _growth_path(
+            inp.growth_start,
+            inp.terminal_growth,
+            max(inp.years - last_rev_consensus_index, 1),
+        )
     last_consensus_index = (
         max(consensus_margins_by_index) if consensus_margins_by_index else None
     )
@@ -212,7 +227,11 @@ def run_dcf(inp: DCFInputs) -> DCFResult:
                     else inp.growth_start
                 )
             else:
-                growth = fade_growths[index - 2]
+                if index > last_rev_consensus_index:
+                    fade_offset = index - last_rev_consensus_index - 1
+                else:
+                    fade_offset = 0
+                growth = fade_growths[min(fade_offset, len(fade_growths) - 1)]
                 revenue = revenue_prev * (1 + growth)
 
             if consensus_ebit is not None and pd.notna(consensus_ebit):
@@ -254,7 +273,8 @@ def run_dcf(inp: DCFInputs) -> DCFResult:
             nwc = revenue * inp.nwc_pct
         delta_nwc = nwc - nwc_prev
         fcff = nopat + depreciation - capex - delta_nwc
-        discount = 1 / (1 + inp.wacc) ** index
+        discount_period = index - 0.5 if inp.mid_year else index
+        discount = 1 / (1 + inp.wacc) ** discount_period
         present_value = fcff * discount
 
         if inp.base_year:
@@ -282,15 +302,40 @@ def run_dcf(inp: DCFInputs) -> DCFResult:
         revenue_prev = revenue
         nwc_prev = nwc
         fcff_last = fcff
+        nopat_last = nopat
+        delta_nwc_last = delta_nwc
 
-    terminal_value = fcff_last * (1 + inp.terminal_growth) / (inp.wacc - inp.terminal_growth)
-    pv_terminal = terminal_value / (1 + inp.wacc) ** inp.years
+    terminal_fcff = (
+        nopat_last - delta_nwc_last
+        if inp.normalize_terminal_reinvestment
+        else fcff_last
+    )
+    terminal_value = (
+        terminal_fcff * (1 + inp.terminal_growth) / (inp.wacc - inp.terminal_growth)
+    )
+    terminal_discount_period = inp.years - 0.5 if inp.mid_year else inp.years
+    pv_terminal = terminal_value / (1 + inp.wacc) ** terminal_discount_period
     pv_fcff = sum(float(row["현재가치"]) for row in rows)
     enterprise_value = pv_fcff + pv_terminal
-    equity_value = enterprise_value - inp.net_debt
+    minority = (
+        float(inp.minority_interest)
+        if inp.minority_interest is not None and pd.notna(inp.minority_interest)
+        else 0.0
+    )
+    equity_value = enterprise_value - inp.net_debt - minority
     value_per_share = equity_value / inp.shares
 
-    if fcff_last <= 0:
+    if (
+        not inp.normalize_terminal_reinvestment
+        and not (manual and inp.manual_capex is not None and inp.manual_da is not None)
+        and inp.capex_pct < inp.da_pct
+        and inp.terminal_growth > 0
+    ):
+        warnings.append(
+            "영구성장률이 양수인데 설비투자율(CapEx)이 감가상각비율(D&A)보다 낮아 "
+            "계속가치가 과대평가될 수 있습니다."
+        )
+    if terminal_fcff <= 0:
         warnings.append("최종 연도 FCFF가 음수여서 계속가치가 음수로 계산되었습니다.")
     if value_per_share <= 0:
         warnings.append("적정주가가 0 이하입니다. 가정을 재검토하세요.")

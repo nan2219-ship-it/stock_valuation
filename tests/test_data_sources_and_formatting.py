@@ -93,6 +93,17 @@ class TestDataSourcesOffline(unittest.TestCase):
         self.assertGreater(ds.snapshot_market_cap("KR"), 0.0)
         self.assertGreater(ds.snapshot_market_cap("US"), 0.0)
 
+        from unittest.mock import Mock, patch
+
+        ds.fetch_kr_industry.cache_clear()
+        fake_resp = Mock()
+        fake_resp.text = '<dl><dt class="line-left">KOSPI : 코스피 전기·전자</dt><dt class="line-left">WICS : 반도체와반도체장비</dt></dl>'
+        fake_resp.raise_for_status = Mock()
+        with patch.object(ds.requests, "get", return_value=fake_resp):
+            ind = ds.fetch_kr_industry("005930")
+        self.assertEqual(ind, "반도체와반도체장비")
+        self.assertEqual(df.classify_industry(ind), "cyclical")
+
         hits = ds.search_stocks(krx, "삼성전자", limit=10)
         self.assertFalse(hits.empty)
         self.assertTrue((hits["Code"].astype(str) == "005930").any())
@@ -126,6 +137,38 @@ class TestDefaultsAndFormatting(unittest.TestCase):
         self.assertEqual(dcf_in.shares, defaults["shares"])
         self.assertEqual(rim_in.shares, defaults["shares"])
         self.assertEqual(ev_in.shares, defaults["shares"])
+
+        # Kd estimation from InterestExpense / TotalDebt & MinorityInterest deduction
+        bundle_mi = make_sample_bundle("USD")
+        bundle_mi.annual["InterestExpense"] = [4.0, 4.4, 4.4]  # 4.4 / 55 = 0.08
+        bundle_mi.annual["MinorityInterest"] = [10.0, 12.0, 15.0]
+        defaults_mi = df.compute_defaults(bundle_mi)
+        self.assertAlmostEqual(defaults_mi["kd"], 0.08, places=6)
+        self.assertAlmostEqual(defaults_mi["minority_interest"], 15.0, places=6)
+        self.assertAlmostEqual(df.default_dcf_inputs(defaults_mi).minority_interest, 15.0, places=6)
+
+        # Normalized margin: 3Y median resists 1Y outlier; cyclical uses 5Y median
+        bundle_outlier = make_sample_bundle("USD")
+        bundle_outlier.profile.industry = "음식료"
+        bundle_outlier.annual["TotalRevenue"] = [100.0, 100.0, 100.0]
+        bundle_outlier.annual["OperatingIncome"] = [-50.0, 15.0, 16.0]
+        defaults_outlier = df.compute_defaults(bundle_outlier)
+        self.assertAlmostEqual(defaults_outlier["normalized_margin"], 0.15, places=6)
+
+        bundle_cyc = make_sample_bundle("USD")
+        bundle_cyc.profile.industry = "반도체"
+        bundle_cyc.annual = pd.DataFrame(
+            {
+                "TotalRevenue": [100.0] * 5,
+                "OperatingIncome": [-10.0, 5.0, 20.0, 25.0, 30.0],
+                "NetIncome": [10.0] * 5,
+                "StockholdersEquity": [100.0] * 5,
+                "BasicAverageShares": [100.0] * 5,
+            },
+            index=pd.to_datetime(["2021-12-31", "2022-12-31", "2023-12-31", "2024-12-31", "2025-12-31"]),
+        )
+        defaults_cyc = df.compute_defaults(bundle_cyc)
+        self.assertAlmostEqual(defaults_cyc["normalized_margin"], 0.20, places=6)
 
     def test_formatting_krw_and_usd(self) -> None:
         st.session_state.clear()

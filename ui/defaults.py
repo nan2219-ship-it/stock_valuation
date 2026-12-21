@@ -132,6 +132,20 @@ def classify_industry(industry: str) -> str:
     return "other"
 
 
+INDUSTRY_LABELS: dict[str, str] = {
+    "financial": "금융",
+    "reit": "리츠",
+    "biotech": "바이오/제약",
+    "cyclical": "경기민감",
+    "other": "일반",
+}
+
+
+def industry_label(industry: str) -> str:
+    """Return a Korean display label for the classified valuation regime."""
+    return INDUSTRY_LABELS.get(classify_industry(industry), "일반")
+
+
 
 def tangible_equity(
     bundle: ds.StockBundle, defaults: dict[str, float]
@@ -434,12 +448,18 @@ def compute_defaults(bundle: ds.StockBundle) -> dict[str, float]:
         cash = 0.0
 
     net_debt = (debt if pd.notna(debt) else 0.0) - cash
+    minority_raw = _latest_any([quarterly, annual], "MinorityInterest")
+    minority_interest = (
+        float(minority_raw)
+        if pd.notna(minority_raw) and minority_raw > 0
+        else 0.0
+    )
 
     # --- margins ---------------------------------------------------------
     ebit_margin = ebit / revenue if pd.notna(revenue) and revenue > 0 and pd.notna(ebit) else 0.10
-    normalized_margins: list[float] = []
+    margin_history: list[float] = []
     if annual is not None and not annual.empty:
-        for _, row in annual.tail(3).iterrows():
+        for _, row in annual.sort_index().iterrows():
             past_revenue = row.get("TotalRevenue")
             past_ebit = row.get("OperatingIncome")
             if (
@@ -447,12 +467,23 @@ def compute_defaults(bundle: ds.StockBundle) -> dict[str, float]:
                 and past_revenue > 0
                 and pd.notna(past_ebit)
             ):
-                normalized_margins.append(past_ebit / past_revenue)
-    normalized_margin = (
-        float(np.mean(normalized_margins))
-        if normalized_margins
-        else ebit_margin
+                margin_history.append(float(past_ebit) / float(past_revenue))
+    sector = classify_industry(profile.industry)
+    margin_3y_mean = (
+        float(np.mean(margin_history[-3:])) if margin_history else ebit_margin
     )
+    margin_5y_median = (
+        float(np.median(margin_history[-5:])) if margin_history else ebit_margin
+    )
+    if sector == "cyclical" and len(margin_history) >= 3:
+        normalized_margin = margin_5y_median
+        normalized_margin_basis = f"경기민감 {min(len(margin_history), 5)}년 중앙값"
+    elif margin_history:
+        normalized_margin = float(np.median(margin_history[-3:]))
+        normalized_margin_basis = f"최근 {min(len(margin_history), 3)}년 중앙값"
+    else:
+        normalized_margin = ebit_margin
+        normalized_margin_basis = "최근 영업이익률"
     normalized_margin = float(np.clip(normalized_margin, -1.0, 1.0))
     da_pct = depreciation / revenue if pd.notna(revenue) and revenue > 0 else 0.0
     capex_pct_latest = capex / revenue if pd.notna(revenue) and revenue > 0 else 0.0
@@ -815,9 +846,18 @@ def compute_defaults(bundle: ds.StockBundle) -> dict[str, float]:
         ke = 0.11
     equity_mv = profile.market_cap if pd.notna(profile.market_cap) and profile.market_cap > 0 else equity
     debt_value = debt if pd.notna(debt) and debt > 0 else 0.0
+    interest_expense = _latest(annual, "InterestExpense")
+    if (
+        debt_value > 0
+        and pd.notna(interest_expense)
+        and abs(float(interest_expense)) > 0
+    ):
+        kd = _clip(abs(float(interest_expense)) / debt_value, 0.02, 0.12, 0.045)
+    else:
+        kd = 0.045
     if pd.notna(equity_mv) and equity_mv > 0:
         total_capital = equity_mv + debt_value
-        wacc = (equity_mv / total_capital) * ke + (debt_value / total_capital) * 0.045 * (1 - tax_rate)
+        wacc = (equity_mv / total_capital) * ke + (debt_value / total_capital) * kd * (1 - tax_rate)
     else:
         wacc = ke
     wacc = _clip(wacc, 0.05, 0.20, ke)
@@ -849,10 +889,15 @@ def compute_defaults(bundle: ds.StockBundle) -> dict[str, float]:
         "debt": debt,
         "cash": cash,
         "net_debt": net_debt,
+        "minority_interest": minority_interest,
         "shares": shares,
         "tax_rate": tax_rate,
         "growth": growth,
         "ebit_margin": ebit_margin,
+        "normalized_margin": normalized_margin,
+        "normalized_margin_3y_mean": margin_3y_mean,
+        "normalized_margin_5y_median": margin_5y_median,
+        "normalized_margin_basis": normalized_margin_basis,
         "da_pct": da_pct,
         "capex_pct": capex_pct,
         "capex_pct_latest": capex_pct_latest,
@@ -863,6 +908,7 @@ def compute_defaults(bundle: ds.StockBundle) -> dict[str, float]:
         "payout": payout,
         "wacc": wacc,
         "ke": ke,
+        "kd": kd,
         "terminal_growth": terminal_growth,
         "ev_multiple": ev_multiple,
         "base_year": forecast_year,
@@ -1048,6 +1094,7 @@ def default_dcf_inputs(
         wacc=defaults["wacc"],
         terminal_growth=defaults["terminal_growth"],
         net_debt=defaults["net_debt"],
+        minority_interest=defaults.get("minority_interest", 0.0),
         shares=defaults["shares"],
         base_year=defaults["base_year"],
         first_year_revenue=first_revenue,

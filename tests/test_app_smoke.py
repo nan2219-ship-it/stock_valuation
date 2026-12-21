@@ -67,6 +67,18 @@ class TestAppSmoke(unittest.TestCase):
             with self.subTest(page=page):
                 at = self._run_with_mocks(selected=True, page=page)
                 self.assertFalse(at.exception, msg=f"{page}: {at.exception}")
+                if page == "밸류에이션":
+                    scenario_tables = [
+                        df.value
+                        for df in at.dataframe
+                        if "시나리오" in df.value.columns
+                    ]
+                    self.assertGreaterEqual(len(scenario_tables), 3)
+                    for tbl in scenario_tables[:3]:
+                        self.assertEqual(
+                            list(tbl["시나리오"])[:3],
+                            ["Bear", "Base", "Bull"],
+                        )
 
 
 if __name__ == "__main__":

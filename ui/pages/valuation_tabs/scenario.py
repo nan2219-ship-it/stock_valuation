@@ -153,95 +153,95 @@ def render_scenario_tab(
         scenario_errors: list[str] = []
         for _, row in edited.iterrows():
             name = str(row["구분"])
-    probability = (
-        float(row["확률(%)"])
-        if pd.notna(row["확률(%)"])
-        else 0.0
-    )
-    growth_delta = float(row["성장률 조정(%p)"]) / 100
-    margin_delta = float(row["정상화 마진 조정(%p)"]) / 100
-    wacc_delta = float(row["WACC 조정(%p)"]) / 100
-    terminal_delta = float(row["영구성장률 조정(%p)"]) / 100
-
-    growth = float(base.growth_start + growth_delta)
-    margin = float(
-        np.clip(base.normalized_margin + margin_delta, -1.0, 1.0)
-    )
-    wacc = float(base.wacc + wacc_delta)
-    terminal_growth = float(
-        base.terminal_growth + terminal_delta
-    )
-
-    result = None
-    if wacc <= terminal_growth:
-        scenario_errors.append(
-            f"{name}: WACC가 영구성장률보다 커야 합니다."
-        )
-    else:
-        try:
-            scenario_input = replace(
-                base,
-                growth_start=growth,
-                normalized_margin=margin,
-                wacc=wacc,
-                terminal_growth=terminal_growth,
+            probability = (
+                float(row["확률(%)"])
+                if pd.notna(row["확률(%)"])
+                else 0.0
             )
-            result = val.run_dcf(scenario_input)
-        except ValueError as exc:
-            scenario_errors.append(f"{name}: {exc}")
+            growth_delta = float(row["성장률 조정(%p)"]) / 100
+            margin_delta = float(row["정상화 마진 조정(%p)"]) / 100
+            wacc_delta = float(row["WACC 조정(%p)"]) / 100
+            terminal_delta = float(row["영구성장률 조정(%p)"]) / 100
 
-    scenario_results.append(
-        {
-            "name": name,
-            "probability": probability,
-            "growth": growth,
-            "margin": margin,
-            "wacc": wacc,
-            "terminal_growth": terminal_growth,
-            "result": result,
-        }
-    )
+            growth = float(base.growth_start + growth_delta)
+            margin = float(
+                np.clip(base.normalized_margin + margin_delta, -1.0, 1.0)
+            )
+            wacc = float(base.wacc + wacc_delta)
+            terminal_growth = float(
+                base.terminal_growth + terminal_delta
+            )
 
-    dcf_scenario_results = scenario_results
-    probability_sum = sum(
-        max(0.0, float(item["probability"]))
-        for item in scenario_results
-    )
-    weights = []
-    for item in scenario_results:
-        if probability_sum > 0:
-            weights.append(max(0.0, float(item["probability"])) / probability_sum)
-        else:
-            weights.append(1 / len(scenario_results))
-
-    valid_pairs = [
-        (weight, item["result"].value_per_share)
-        for weight, item in zip(weights, scenario_results)
-        if item["result"] is not None
-    ]
-    weighted_price = (
-        sum(weight * price for weight, price in valid_pairs)
-        / sum(weight for weight, _ in valid_pairs)
-        if valid_pairs
-        else float("nan")
-    )
-
-    metric_columns = st.columns(4)
-    for column, item in zip(metric_columns[:3], scenario_results):
-        result = item["result"]
-        column.metric(
-            str(item["name"]),
-            fmt_price(result.value_per_share) if result else "-",
-            delta=(
-                fmt_pct(
-                    val.upside(result.value_per_share, profile.price),
-                    signed=True,
+            result = None
+            if wacc <= terminal_growth:
+                scenario_errors.append(
+                    f"{name}: WACC가 영구성장률보다 커야 합니다."
                 )
-                if result
-                else None
-        ),
-        border=True,
-    )
+            else:
+                try:
+                    scenario_input = replace(
+                        base,
+                        growth_start=growth,
+                        normalized_margin=margin,
+                        wacc=wacc,
+                        terminal_growth=terminal_growth,
+                    )
+                    result = val.run_dcf(scenario_input)
+                except ValueError as exc:
+                    scenario_errors.append(f"{name}: {exc}")
+
+            scenario_results.append(
+                {
+                    "name": name,
+                    "probability": probability,
+                    "growth": growth,
+                    "margin": margin,
+                    "wacc": wacc,
+                    "terminal_growth": terminal_growth,
+                    "result": result,
+                }
+            )
+
+        dcf_scenario_results = scenario_results
+        probability_sum = sum(
+            max(0.0, float(item["probability"]))
+            for item in scenario_results
+        )
+        weights = []
+        for item in scenario_results:
+            if probability_sum > 0:
+                weights.append(max(0.0, float(item["probability"])) / probability_sum)
+            else:
+                weights.append(1 / len(scenario_results))
+
+        valid_pairs = [
+            (weight, item["result"].value_per_share)
+            for weight, item in zip(weights, scenario_results)
+            if item["result"] is not None
+        ]
+        weighted_price = (
+            sum(weight * price for weight, price in valid_pairs)
+            / sum(weight for weight, _ in valid_pairs)
+            if valid_pairs
+            else float("nan")
+        )
+
+        metric_columns = st.columns(4)
+        for column, item in zip(metric_columns[:3], scenario_results):
+            result = item["result"]
+            column.metric(
+                str(item["name"]),
+                fmt_price(result.value_per_share) if result else "-",
+                delta=(
+                    fmt_pct(
+                        val.upside(result.value_per_share, profile.price),
+                        signed=True,
+                    )
+                    if result
+                    else None
+                ),
+                border=True,
+            )
         metric_columns[3].metric(
             "확률가중 참고값",
             fmt_price(weighted_price) if pd.notna(weighted_price) else "-",
@@ -256,114 +256,114 @@ def render_scenario_tab(
         table_rows: list[dict[str, str]] = []
         for item, weight in zip(scenario_results, weights):
             result = item["result"]
-    table_rows.append(
-        {
-            "시나리오": str(item["name"]),
-            "확률": f"{float(item['probability']):.0f}%",
-            "가중치": f"{weight * 100:.0f}%",
-            "성장률": fmt_pct(float(item["growth"])),
-            "정상화 마진": fmt_pct(float(item["margin"])),
-            "WACC": fmt_pct(float(item["wacc"])),
-            "영구성장률": fmt_pct(float(item["terminal_growth"])),
-            "적정주가": (
-                fmt_price(result.value_per_share) if result else "-"
-            ),
-            "현재가 대비": (
-                fmt_pct(
-                    val.upside(result.value_per_share, profile.price),
-                    signed=True,
-                )
-                if result
-                else "-"
-            ),
-            "계속가치 비중": (
-                fmt_pct(result.terminal_share) if result else "-"
-            ),
-        }
-    )
-    if pd.notna(weighted_price):
-        table_rows.append(
-            {
-                "시나리오": "확률가중 참고값",
-                "확률": "100%",
-                "가중치": "100%",
-                "성장률": "-",
-                "정상화 마진": "-",
-                "WACC": "-",
-                "영구성장률": "-",
-                "적정주가": fmt_price(weighted_price),
-                "현재가 대비": fmt_pct(
-                    val.upside(weighted_price, profile.price), signed=True
-                ),
-                "계속가치 비중": "-",
-            }
-        )
-    st.dataframe(
-        pd.DataFrame(table_rows),
-        hide_index=True,
-        width="stretch",
-    )
-
-    chart_items = [
-        (str(item["name"]), item["result"].value_per_share)
-        for item in scenario_results
-        if item["result"] is not None
-    ]
-    if chart_items:
-        colors = {
-            "Bear": "#ef4444",
-            "Base": "#3b82f6",
-            "Bull": "#10b981",
-        }
-        figure = go.Figure(
-            go.Bar(
-                x=[price for _, price in chart_items],
-                y=[name for name, _ in chart_items],
-                orientation="h",
-                marker_color=[
-                    colors.get(name, "#6b7280")
-                    for name, _ in chart_items
-                ],
-                text=[
-                    fmt_price(price) for _, price in chart_items
-                ],
-                textposition="outside",
+            table_rows.append(
+                {
+                    "시나리오": str(item["name"]),
+                    "확률": f"{float(item['probability']):.0f}%",
+                    "가중치": f"{weight * 100:.0f}%",
+                    "성장률": fmt_pct(float(item["growth"])),
+                    "정상화 마진": fmt_pct(float(item["margin"])),
+                    "WACC": fmt_pct(float(item["wacc"])),
+                    "영구성장률": fmt_pct(float(item["terminal_growth"])),
+                    "적정주가": (
+                        fmt_price(result.value_per_share) if result else "-"
+                    ),
+                    "현재가 대비": (
+                        fmt_pct(
+                            val.upside(result.value_per_share, profile.price),
+                            signed=True,
+                        )
+                        if result
+                        else "-"
+                    ),
+                    "계속가치 비중": (
+                        fmt_pct(result.terminal_share) if result else "-"
+                    ),
+                }
             )
-        )
-        figure.add_vline(
-            x=profile.price,
-            line_dash="dash",
-            line_color="#111827",
-            annotation_text="현재가",
-            annotation_position="top",
-        )
-        figure.update_layout(
-            height=320,
-            margin=dict(l=10, r=30, t=30, b=10),
-            xaxis_title=f"적정주가 ({'달러' if _usd() else '원'})",
-            yaxis=dict(
-                categoryorder="array",
-                categoryarray=[name for name, _ in reversed(chart_items)],
-            ),
-            showlegend=False,
-        )
-        _show_chart(
-            figure,
+        if pd.notna(weighted_price):
+            table_rows.append(
+                {
+                    "시나리오": "확률가중 참고값",
+                    "확률": "100%",
+                    "가중치": "100%",
+                    "성장률": "-",
+                    "정상화 마진": "-",
+                    "WACC": "-",
+                    "영구성장률": "-",
+                    "적정주가": fmt_price(weighted_price),
+                    "현재가 대비": fmt_pct(
+                        val.upside(weighted_price, profile.price), signed=True
+                    ),
+                    "계속가치 비중": "-",
+                }
+            )
+        st.dataframe(
+            pd.DataFrame(table_rows),
+            hide_index=True,
             width="stretch",
-            key=f"dcf_scenario_chart_{code}",
         )
 
-    for message in scenario_errors:
-        st.warning(message)
-    if probability_sum <= 0:
+        chart_items = [
+            (str(item["name"]), item["result"].value_per_share)
+            for item in scenario_results
+            if item["result"] is not None
+        ]
+        if chart_items:
+            colors = {
+                "Bear": "#ef4444",
+                "Base": "#3b82f6",
+                "Bull": "#10b981",
+            }
+            figure = go.Figure(
+                go.Bar(
+                    x=[price for _, price in chart_items],
+                    y=[name for name, _ in chart_items],
+                    orientation="h",
+                    marker_color=[
+                        colors.get(name, "#6b7280")
+                        for name, _ in chart_items
+                    ],
+                    text=[
+                        fmt_price(price) for _, price in chart_items
+                    ],
+                    textposition="outside",
+                )
+            )
+            figure.add_vline(
+                x=profile.price,
+                line_dash="dash",
+                line_color="#111827",
+                annotation_text="현재가",
+                annotation_position="top",
+            )
+            figure.update_layout(
+                height=320,
+                margin=dict(l=10, r=30, t=30, b=10),
+                xaxis_title=f"적정주가 ({'달러' if _usd() else '원'})",
+                yaxis=dict(
+                    categoryorder="array",
+                    categoryarray=[name for name, _ in reversed(chart_items)],
+                ),
+                showlegend=False,
+            )
+            _show_chart(
+                figure,
+                width="stretch",
+                key=f"dcf_scenario_chart_{code}",
+            )
+
+        for message in scenario_errors:
+            st.warning(message)
+        if probability_sum <= 0:
+            st.caption(
+                "확률이 모두 0이어서 3개 시나리오를 동일 가중치로 계산했습니다."
+            )
+        elif abs(probability_sum - 100) > 0.5:
+            st.caption(
+                "확률 합계가 100%가 아니어서 확률가중 값은 정규화해 계산했습니다."
+            )
         st.caption(
-            "확률이 모두 0이어서 3개 시나리오를 동일 가중치로 계산했습니다."
-        )
-    elif abs(probability_sum - 100) > 0.5:
-        st.caption(
-            "확률 합계가 100%가 아니어서 확률가중 값은 정규화해 계산했습니다."
-        )
-    st.caption(
     "확률은 주관적 입력이며 확률가중 값은 참고용입니다. "
     "아래에서 RIM·EV/EBITDA 시나리오도 각각 설정할 수 있습니다."
                 )
@@ -434,101 +434,101 @@ def render_scenario_tab(
         rim_errors: list[str] = []
         for _, row in rim_edited.iterrows():
             name = str(row["구분"])
-    probability = (
-        float(row["확률(%)"]) if pd.notna(row["확률(%)"]) else 0.0
-    )
-    roe_start = float(
-        np.clip(
-            base_rim.roe_start + float(row["초기 ROE 조정(%p)"]) / 100,
-            -1.0,
-            10.0,
-        )
-    )
-    roe_terminal = float(
-        np.clip(
-            base_rim.roe_terminal + float(row["영구 ROE 조정(%p)"]) / 100,
-            -1.0,
-            10.0,
-        )
-    )
-    ke = float(base_rim.cost_of_equity + float(row["Ke 조정(%p)"]) / 100)
-    terminal_growth = float(
-        base_rim.terminal_growth
-        + float(row["영구성장률 조정(%p)"]) / 100
-    )
-
-    result = None
-    if ke <= terminal_growth:
-        rim_errors.append(
-            f"{name}: Ke가 영구성장률보다 커야 합니다."
-        )
-    else:
-        try:
-            result = val.run_rim(
-                replace(
-                    base_rim,
-                    roe_start=roe_start,
-                    roe_terminal=roe_terminal,
-                    cost_of_equity=ke,
-                    terminal_growth=terminal_growth,
+            probability = (
+                float(row["확률(%)"]) if pd.notna(row["확률(%)"]) else 0.0
+            )
+            roe_start = float(
+                np.clip(
+                    base_rim.roe_start + float(row["초기 ROE 조정(%p)"]) / 100,
+                    -1.0,
+                    10.0,
                 )
             )
-        except ValueError as exc:
-            rim_errors.append(f"{name}: {exc}")
-
-    rim_results.append(
-        {
-            "name": name,
-            "probability": probability,
-            "roe_start": roe_start,
-            "roe_terminal": roe_terminal,
-            "ke": ke,
-            "terminal_growth": terminal_growth,
-            "result": result,
-        }
-    )
-    rim_scenario_results = rim_results
-
-    rim_probability_sum = sum(
-        max(0.0, float(item["probability"])) for item in rim_results
-    )
-    rim_weights = []
-    for item in rim_results:
-        if rim_probability_sum > 0:
-            rim_weights.append(
-                max(0.0, float(item["probability"])) / rim_probability_sum
-            )
-        else:
-            rim_weights.append(1 / len(rim_results))
-    rim_valid = [
-        (weight, item["result"].value_per_share)
-        for weight, item in zip(rim_weights, rim_results)
-        if item["result"] is not None
-    ]
-    rim_weighted = (
-        sum(weight * price for weight, price in rim_valid)
-        / sum(weight for weight, _ in rim_valid)
-        if rim_valid
-        else float("nan")
-    )
-
-    rim_metric_columns = st.columns(4)
-    for column, item in zip(rim_metric_columns[:3], rim_results):
-        result = item["result"]
-        column.metric(
-            str(item["name"]),
-            fmt_price(result.value_per_share) if result else "-",
-            delta=(
-                fmt_pct(
-                    val.upside(result.value_per_share, profile.price),
-                    signed=True,
+            roe_terminal = float(
+                np.clip(
+                    base_rim.roe_terminal + float(row["영구 ROE 조정(%p)"]) / 100,
+                    -1.0,
+                    10.0,
                 )
-                if result
-                else None
-            ),
-            border=True,
+            )
+            ke = float(base_rim.cost_of_equity + float(row["Ke 조정(%p)"]) / 100)
+            terminal_growth = float(
+                base_rim.terminal_growth
+                + float(row["영구성장률 조정(%p)"]) / 100
+            )
+
+            result = None
+            if ke <= terminal_growth:
+                rim_errors.append(
+                    f"{name}: Ke가 영구성장률보다 커야 합니다."
+                )
+            else:
+                try:
+                    result = val.run_rim(
+                        replace(
+                            base_rim,
+                            roe_start=roe_start,
+                            roe_terminal=roe_terminal,
+                            cost_of_equity=ke,
+                            terminal_growth=terminal_growth,
+                        )
+                    )
+                except ValueError as exc:
+                    rim_errors.append(f"{name}: {exc}")
+
+            rim_results.append(
+                {
+                    "name": name,
+                    "probability": probability,
+                    "roe_start": roe_start,
+                    "roe_terminal": roe_terminal,
+                    "ke": ke,
+                    "terminal_growth": terminal_growth,
+                    "result": result,
+                }
+            )
+        rim_scenario_results = rim_results
+
+        rim_probability_sum = sum(
+            max(0.0, float(item["probability"])) for item in rim_results
         )
-    rim_metric_columns[3].metric(
+        rim_weights = []
+        for item in rim_results:
+            if rim_probability_sum > 0:
+                rim_weights.append(
+                    max(0.0, float(item["probability"])) / rim_probability_sum
+                )
+            else:
+                rim_weights.append(1 / len(rim_results))
+        rim_valid = [
+            (weight, item["result"].value_per_share)
+            for weight, item in zip(rim_weights, rim_results)
+            if item["result"] is not None
+        ]
+        rim_weighted = (
+            sum(weight * price for weight, price in rim_valid)
+            / sum(weight for weight, _ in rim_valid)
+            if rim_valid
+            else float("nan")
+        )
+
+        rim_metric_columns = st.columns(4)
+        for column, item in zip(rim_metric_columns[:3], rim_results):
+            result = item["result"]
+            column.metric(
+                str(item["name"]),
+                fmt_price(result.value_per_share) if result else "-",
+                delta=(
+                    fmt_pct(
+                        val.upside(result.value_per_share, profile.price),
+                        signed=True,
+                    )
+                    if result
+                    else None
+                ),
+                border=True,
+            )
+        rim_metric_columns[3].metric(
             "확률가중 참고값",
             fmt_price(rim_weighted) if pd.notna(rim_weighted) else "-",
             delta=(
@@ -539,72 +539,72 @@ def render_scenario_tab(
             border=True,
         )
 
-    rim_table_rows: list[dict[str, str]] = []
-    for item, weight in zip(rim_results, rim_weights):
-        result = item["result"]
-        rim_table_rows.append(
-            {
-                "시나리오": str(item["name"]),
-                "확률": f"{float(item['probability']):.0f}%",
-                "가중치": f"{weight * 100:.0f}%",
-                "초기 ROE": fmt_pct(float(item["roe_start"])),
-                "영구 ROE": fmt_pct(float(item["roe_terminal"])),
-                "Ke": fmt_pct(float(item["ke"])),
-                "영구성장률": fmt_pct(float(item["terminal_growth"])),
-                "적정주가": (
-                    fmt_price(result.value_per_share) if result else "-"
-                ),
-                "현재가 대비": (
-                    fmt_pct(
-                        val.upside(result.value_per_share, profile.price),
-                        signed=True,
-                    )
-                    if result
-                    else "-"
-                ),
-                "계속가치 비중": (
-                    fmt_pct(result.terminal_share) if result else "-"
-                ),
-            }
+        rim_table_rows: list[dict[str, str]] = []
+        for item, weight in zip(rim_results, rim_weights):
+            result = item["result"]
+            rim_table_rows.append(
+                {
+                    "시나리오": str(item["name"]),
+                    "확률": f"{float(item['probability']):.0f}%",
+                    "가중치": f"{weight * 100:.0f}%",
+                    "초기 ROE": fmt_pct(float(item["roe_start"])),
+                    "영구 ROE": fmt_pct(float(item["roe_terminal"])),
+                    "Ke": fmt_pct(float(item["ke"])),
+                    "영구성장률": fmt_pct(float(item["terminal_growth"])),
+                    "적정주가": (
+                        fmt_price(result.value_per_share) if result else "-"
+                    ),
+                    "현재가 대비": (
+                        fmt_pct(
+                            val.upside(result.value_per_share, profile.price),
+                            signed=True,
+                        )
+                        if result
+                        else "-"
+                    ),
+                    "계속가치 비중": (
+                        fmt_pct(result.terminal_share) if result else "-"
+                    ),
+                }
+            )
+        if pd.notna(rim_weighted):
+            rim_table_rows.append(
+                {
+                    "시나리오": "확률가중 참고값",
+                    "확률": "100%",
+                    "가중치": "100%",
+                    "초기 ROE": "-",
+                    "영구 ROE": "-",
+                    "Ke": "-",
+                    "영구성장률": "-",
+                    "적정주가": fmt_price(rim_weighted),
+                    "현재가 대비": fmt_pct(
+                        val.upside(rim_weighted, profile.price), signed=True
+                    ),
+                    "계속가치 비중": "-",
+                }
+            )
+        st.dataframe(
+            pd.DataFrame(rim_table_rows),
+            hide_index=True,
+            width="stretch",
         )
-    if pd.notna(rim_weighted):
-        rim_table_rows.append(
-            {
-                "시나리오": "확률가중 참고값",
-                "확률": "100%",
-                "가중치": "100%",
-                "초기 ROE": "-",
-                "영구 ROE": "-",
-                "Ke": "-",
-                "영구성장률": "-",
-                "적정주가": fmt_price(rim_weighted),
-                "현재가 대비": fmt_pct(
-                    val.upside(rim_weighted, profile.price), signed=True
-                ),
-                "계속가치 비중": "-",
-            }
+        render_scenario_chart(
+            [str(item["name"]) for item in rim_results if item["result"]],
+            [
+                item["result"].value_per_share
+                for item in rim_results
+                if item["result"]
+            ],
+            profile.price,
+            f"rim_scenario_chart_{code}",
         )
-    st.dataframe(
-        pd.DataFrame(rim_table_rows),
-        hide_index=True,
-        width="stretch",
-    )
-    render_scenario_chart(
-        [str(item["name"]) for item in rim_results if item["result"]],
-        [
-            item["result"].value_per_share
-            for item in rim_results
-            if item["result"]
-        ],
-        profile.price,
-        f"rim_scenario_chart_{code}",
-    )
-    for message in rim_errors:
-        st.warning(message)
-    st.caption(
-        "RIM 시나리오는 각 모델의 확률을 독립적으로 사용합니다. "
-        "확률가중 값은 참고용입니다."
-    )
+        for message in rim_errors:
+            st.warning(message)
+        st.caption(
+            "RIM 시나리오는 각 모델의 확률을 독립적으로 사용합니다. "
+            "확률가중 값은 참고용입니다."
+        )
 
     st.divider()
     st.markdown("**EV/EBITDA 시나리오**")
@@ -711,42 +711,42 @@ def render_scenario_tab(
         ev_warnings: list[str] = []
         for _, row in ev_edited.iterrows():
             name = str(row["구분"])
-    probability = (
-        float(row["확률(%)"]) if pd.notna(row["확률(%)"]) else 0.0
-    )
-    adjustment = (
-        float(row["EBITDA 조정(%)"])
-        if pd.notna(row["EBITDA 조정(%)"])
-        else 0.0
-    )
-    if abs(adjustment) > 50:
-        ev_warnings.append(
-            f"{name}: EBITDA 조정이 ±50%를 넘습니다 "
-            f"({adjustment:+.1f}%). 결과 해석에 주의하세요."
-        )
-    ebitda = float(base_ev.ebitda * (1 + adjustment / 100))
-    multiple_adjustment = (
-        float(row["목표배수 조정(배)"])
-        if pd.notna(row["목표배수 조정(배)"])
-        else 0.0
-    )
-    multiple = float(base_ev.multiple + multiple_adjustment)
-    result = None
-    if ebitda <= 0 or multiple <= 0:
-        ev_errors.append(
-            f"{name}: EBITDA와 목표배수는 0보다 커야 합니다."
-        )
-    else:
-        try:
-            result = val.run_ev_ebitda(
-                replace(
-                    base_ev,
-                    ebitda=ebitda,
-                    multiple=multiple,
-                )
+            probability = (
+                float(row["확률(%)"]) if pd.notna(row["확률(%)"]) else 0.0
             )
-        except ValueError as exc:
-            ev_errors.append(f"{name}: {exc}")
+            adjustment = (
+                float(row["EBITDA 조정(%)"])
+                if pd.notna(row["EBITDA 조정(%)"])
+                else 0.0
+            )
+            if abs(adjustment) > 50:
+                ev_warnings.append(
+                    f"{name}: EBITDA 조정이 ±50%를 넘습니다 "
+                    f"({adjustment:+.1f}%). 결과 해석에 주의하세요."
+                )
+            ebitda = float(base_ev.ebitda * (1 + adjustment / 100))
+            multiple_adjustment = (
+                float(row["목표배수 조정(배)"])
+                if pd.notna(row["목표배수 조정(배)"])
+                else 0.0
+            )
+            multiple = float(base_ev.multiple + multiple_adjustment)
+            result = None
+            if ebitda <= 0 or multiple <= 0:
+                ev_errors.append(
+                    f"{name}: EBITDA와 목표배수는 0보다 커야 합니다."
+                )
+            else:
+                try:
+                    result = val.run_ev_ebitda(
+                        replace(
+                            base_ev,
+                            ebitda=ebitda,
+                            multiple=multiple,
+                        )
+                    )
+                except ValueError as exc:
+                    ev_errors.append(f"{name}: {exc}")
 
             ev_results.append(
                 {

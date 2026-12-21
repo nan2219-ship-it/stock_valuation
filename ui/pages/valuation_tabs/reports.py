@@ -103,6 +103,19 @@ def render_valuation_reports(
                 ("예측 기간", f"{dcf_inputs.years}년"),
                 ("기준연도", str(dcf_inputs.base_year)),
                 (
+                    "계속가치 CapEx=D&A 정규화",
+                    "적용" if dcf_inputs.normalize_terminal_reinvestment else "미적용",
+                ),
+                (
+                    "할인 시점",
+                    "연중 할인 (Mid-Year)" if dcf_inputs.mid_year else "기말 할인",
+                ),
+                *(
+                    [("비지배주주지분", fmt_eok(dcf_inputs.minority_interest))]
+                    if dcf_inputs.minority_interest > 0
+                    else []
+                ),
+                (
             "첫 예측연도 매출",
             fmt_eok(dcf_inputs.first_year_revenue)
             if dcf_inputs.first_year_revenue is not None
