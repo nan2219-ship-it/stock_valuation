@@ -646,6 +646,43 @@ def fetch_nominal_gdp(region: str) -> tuple[float, int]:
     return float("nan"), 0
 
 
+_FX_TARGETS = (
+    ("FX_USDKRW", "달러 (USD)"),
+    ("FX_EURKRW", "유로 (EUR)"),
+    ("FX_JPYKRW", "엔 (JPY 100엔)"),
+    ("FX_CNYKRW", "위안 (CNY)"),
+)
+
+
+def fetch_fx_rates() -> list[dict[str, float | str]]:
+    """Fetch KRW-based exchange rates (USD, EUR, JPY 100, CNY) from Naver."""
+    rows: list[dict[str, float | str]] = []
+    for code, label in _FX_TARGETS:
+        try:
+            payload = _get_json(
+                f"https://m.stock.naver.com/front-api/marketIndex/productDetail"
+                f"?category=exchange&reutersCode={code}",
+                MOBILE_HEADERS,
+            )
+            result = payload.get("result") or {}
+            rate = _to_float(result.get("closePrice") or result.get("calcPrice"))
+            if pd.isna(rate):
+                continue
+            rows.append(
+                {
+                    "code": code,
+                    "label": label,
+                    "rate": float(rate),
+                    "change": _to_float(result.get("fluctuations")),
+                    "change_pct": _to_float(result.get("fluctuationsRatio")),
+                    "traded_at": str(result.get("localTradedAt") or ""),
+                }
+            )
+        except Exception:
+            continue
+    return rows
+
+
 def search_stocks(listing: pd.DataFrame, query: str, limit: int = 50) -> pd.DataFrame:
     """Search by company name (partial) or ticker/code."""
     query = str(query or "").strip()

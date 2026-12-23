@@ -10,7 +10,13 @@ import streamlit as st
 
 import data_sources as ds
 import valuation as val
-from ..components import Loaders, _buffett_region, _open_company_overview, render_buffett_indicator
+from ..components import (
+    Loaders,
+    _buffett_region,
+    _open_company_overview,
+    render_buffett_indicator,
+    render_fx_rates,
+)
 from ..defaults import (
     ALTERNATIVE_HELP,
     EV_ALT_REASONS,
@@ -410,6 +416,8 @@ def render_dashboard(bundle: ds.StockBundle, loaders: Loaders) -> None:
 
     st.divider()
     render_buffett_indicator(loaders, profile.market)
+    st.divider()
+    render_fx_rates(loaders)
     st.divider()
     st.subheader("주가 추이")
     render_price_chart(prices, key=f"price_chart_{profile.code}")

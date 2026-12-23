@@ -104,6 +104,23 @@ class TestDataSourcesOffline(unittest.TestCase):
         self.assertEqual(ind, "반도체와반도체장비")
         self.assertEqual(df.classify_industry(ind), "cyclical")
 
+        fake_fx = {
+            "result": {
+                "closePrice": "1,339.00",
+                "fluctuations": "0.50",
+                "fluctuationsRatio": "0.04",
+                "localTradedAt": "2026-12-23T21:36:53+09:00",
+            }
+        }
+        with patch.object(ds, "_get_json", return_value=fake_fx):
+            fx_rows = ds.fetch_fx_rates()
+        self.assertEqual(len(fx_rows), 4)
+        self.assertEqual(
+            [row["label"] for row in fx_rows],
+            ["달러 (USD)", "유로 (EUR)", "엔 (JPY 100엔)", "위안 (CNY)"],
+        )
+        self.assertAlmostEqual(float(fx_rows[0]["rate"]), 1339.0, places=2)
+
         hits = ds.search_stocks(krx, "삼성전자", limit=10)
         self.assertFalse(hits.empty)
         self.assertTrue((hits["Code"].astype(str) == "005930").any())

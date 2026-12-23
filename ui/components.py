@@ -27,6 +27,7 @@ class Loaders:
     screening_data: Callable[..., Any]
     us_screening_basics: Callable[..., Any]
     us_screening_details: Callable[..., Any]
+    fx_rates: Callable[..., Any] | None = None
 
 
 def _clear_selection() -> None:
@@ -376,6 +377,42 @@ def render_buffett_indicator(loaders: Loaders, region: str) -> None:
             "범위가 달라 같은 선상에서 직접 비교할 때는 차이를 감안하세요."
         )
 
+
+def render_fx_rates(loaders: Loaders) -> None:
+    """Render 4 KRW-based exchange rate cards (USD, EUR, JPY, CNY)."""
+    st.subheader("환율 정보 (원화 기준)")
+    try:
+        rows = loaders.fx_rates() if loaders.fx_rates else ds.fetch_fx_rates()
+    except Exception:
+        rows = []
+
+    if not rows:
+        st.warning("환율 정보를 불러오지 못했습니다.")
+        return
+
+    cols = st.columns(len(rows))
+    traded_at = ""
+    for col, item in zip(cols, rows):
+        rate = float(item["rate"])
+        change = item.get("change", float("nan"))
+        change_pct = item.get("change_pct", float("nan"))
+        if pd.notna(change) and pd.notna(change_pct):
+            delta_text: str | None = f"{float(change):+,.2f}원 ({float(change_pct):+.2f}%)"
+        elif pd.notna(change):
+            delta_text = f"{float(change):+,.2f}원"
+        else:
+            delta_text = None
+        col.metric(
+            str(item["label"]),
+            f"{rate:,.2f}원",
+            delta=delta_text,
+            border=True,
+        )
+        if not traded_at and item.get("traded_at"):
+            traded_at = str(item["traded_at"])
+
+    if traded_at:
+        st.caption(f"기준: 하나은행 매매기준율 · {traded_at[:16].replace('T', ' ')}")
 
 
 def _render_footer() -> None:

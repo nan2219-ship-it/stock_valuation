@@ -200,6 +200,11 @@ def load_company_consensus(region: str, code: str, reuters_code: str) -> dict:
     return ds.fetch_naver_domestic_consensus(code)
 
 
+@st.cache_data(ttl=1800, show_spinner=False)
+def load_fx_rates() -> list[dict[str, float | str]]:
+    return ds.fetch_fx_rates()
+
+
 # ---------------------------------------------------------------------------
 # Main routing
 # ---------------------------------------------------------------------------
@@ -215,6 +220,7 @@ def main() -> None:
         screening_data=load_screening_data,
         us_screening_basics=load_us_screening_basics,
         us_screening_details=load_us_screening_details,
+        fx_rates=load_fx_rates,
     )
     selection = render_sidebar(loaders)
     if selection is None:

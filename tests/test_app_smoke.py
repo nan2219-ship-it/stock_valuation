@@ -35,12 +35,19 @@ class TestAppSmoke(unittest.TestCase):
     def _run_with_mocks(self, selected: bool = False, page: str = "대시보드") -> AppTest:
         sample_bundle = make_sample_bundle("KRW")
         empty_flow = pd.DataFrame(columns=["날짜", "외국인", "기관", "개인"])
+        sample_fx = [
+            {"code": "FX_USDKRW", "label": "달러 (USD)", "rate": 1339.0, "change": 0.5, "change_pct": 0.04, "traded_at": "2026-12-23T21:36:53+09:00"},
+            {"code": "FX_EURKRW", "label": "유로 (EUR)", "rate": 1429.52, "change": -2.61, "change_pct": -0.18, "traded_at": "2026-12-23T21:36:53+09:00"},
+            {"code": "FX_JPYKRW", "label": "엔 (JPY 100엔)", "rate": 827.59, "change": -0.43, "change_pct": -0.05, "traded_at": "2026-12-23T21:36:53+09:00"},
+            {"code": "FX_CNYKRW", "label": "위안 (CNY)", "rate": 199.53, "change": 0.07, "change_pct": 0.04, "traded_at": "2026-12-23T21:36:53+09:00"},
+        ]
         with (
             patch.object(ds, "get_krx_listing", side_effect=_krx_snapshot),
             patch.object(ds, "get_us_listing", side_effect=_us_snapshot),
             patch.object(ds, "build_bundle", return_value=sample_bundle),
             patch.object(ds, "fetch_nominal_gdp", return_value=(2_663_300_000_000_000.0, 2025)),
             patch.object(ds, "fetch_buffett_history", return_value=pd.DataFrame()),
+            patch.object(ds, "fetch_fx_rates", return_value=sample_fx),
             patch.object(ds, "fetch_naver_investor_flow", return_value=empty_flow),
             patch.object(ds, "fetch_naver_kr_overview", return_value={"summary": "테스트 기업 개요"}),
             patch.object(ds, "fetch_naver_domestic_consensus", return_value={}),
@@ -67,6 +74,13 @@ class TestAppSmoke(unittest.TestCase):
             with self.subTest(page=page):
                 at = self._run_with_mocks(selected=True, page=page)
                 self.assertFalse(at.exception, msg=f"{page}: {at.exception}")
+                if page == "대시보드":
+                    metric_labels = {m.label for m in at.metric}
+                    self.assertTrue(
+                        {"달러 (USD)", "유로 (EUR)", "엔 (JPY 100엔)", "위안 (CNY)"}.issubset(
+                            metric_labels
+                        )
+                    )
                 if page == "밸류에이션":
                     scenario_tables = [
                         df.value
