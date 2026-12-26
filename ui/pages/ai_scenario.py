@@ -39,7 +39,7 @@ _SCENARIO_ORDER = [
     ("optimistic", "낙관 (Bull)"),
 ]
 
-_GEMINI_MODELS = ("gemini-3.5-flash-lite", "gemini-2.5-pro", "gemini-2.5-flash")
+_GEMINI_MODELS = ("gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-2.5-pro")
 _LS_STORAGE_KEY = "stock_valuation_gemini_api_key"
 
 _LOCAL_STORAGE_JS = """
@@ -118,23 +118,36 @@ def _sync_browser_api_key() -> None:
         st.session_state.setdefault("gemini_api_key_input", st.session_state["user_gemini_api_key"])
 
 
-def call_gemini_generate(
+def call_gemini_generate_with_meta(
     api_key: str,
     prompt: str,
     model: str = "gemini-3.5-flash-lite",
+    use_search: bool = False,
     timeout: int = 60,
-) -> str:
-    """Call Google Gemini REST API directly with the user's own API key."""
+) -> tuple[str, dict[str, Any]]:
+    """Call Google Gemini REST API and return (text, search_metadata)."""
     key = api_key.strip()
     if not key:
         raise ValueError("Gemini API 키가 비어 있습니다.")
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-    resp = requests.post(
-        url,
-        params={"key": key},
-        json={"contents": [{"parts": [{"text": prompt}]}]},
-        timeout=timeout,
-    )
+
+    def _post(with_search: bool) -> requests.Response:
+        body: dict[str, Any] = {"contents": [{"parts": [{"text": prompt}]}]}
+        if with_search:
+            body["tools"] = [{"google_search": {}}]
+        return requests.post(url, params={"key": key}, json=body, timeout=timeout)
+
+    fallback_reason = ""
+    search_used = use_search
+    resp = _post(use_search)
+    if resp.status_code != 200 and use_search:
+        try:
+            fallback_reason = str(resp.json().get("error", {}).get("message", resp.text))
+        except Exception:
+            fallback_reason = resp.text
+        search_used = False
+        resp = _post(False)
+
     if resp.status_code != 200:
         try:
             err_msg = resp.json().get("error", {}).get("message", resp.text)
@@ -149,7 +162,37 @@ def call_gemini_generate(
     text = "\n".join(str(p.get("text", "")) for p in parts if p.get("text"))
     if not text.strip():
         raise RuntimeError("Gemini API가 빈 응답을 반환했습니다.")
-    return text.strip()
+
+    grounding = candidates[0].get("groundingMetadata") or {}
+    queries = [str(q) for q in (grounding.get("webSearchQueries") or []) if q]
+    sources = []
+    for chunk in grounding.get("groundingChunks") or []:
+        web = chunk.get("web") or {}
+        if web.get("uri"):
+            sources.append({"title": str(web.get("title") or web["uri"]), "uri": str(web["uri"])})
+
+    meta = {
+        "search_requested": use_search,
+        "search_used": search_used and bool(queries or sources or grounding),
+        "fallback_reason": fallback_reason,
+        "queries": queries,
+        "sources": sources[:6],
+    }
+    return text.strip(), meta
+
+
+def call_gemini_generate(
+    api_key: str,
+    prompt: str,
+    model: str = "gemini-3.5-flash-lite",
+    use_search: bool = False,
+    timeout: int = 60,
+) -> str:
+    """Call Google Gemini REST API directly with the user's own API key."""
+    text, _ = call_gemini_generate_with_meta(
+        api_key, prompt, model=model, use_search=use_search, timeout=timeout
+    )
+    return text
 
 
 def _default_scenario_frame(
@@ -216,50 +259,23 @@ def _default_scenario_frame(
     return pd.DataFrame(rows)
 
 
-def _build_primary_query(
-    profile: ds.StockProfile,
-    dcf_base: val.DCFInputs | None = None,
-    ev_base: val.EVEBITDAInputs | None = None,
-) -> str:
-    """Build the primary Google/Gemini query."""
-    base_query = f"{profile.name} ({profile.code}) DCF / RIM / 멀티플 민감도 시나리오(보수·중립·낙관) 계산"
-    if dcf_base is None:
-        return base_query
-    sector = industry_label(profile.industry)
-    industry = profile.industry.strip() if profile.industry else "미상"
-    scale = unit_scale()
-    unit = unit_label()
-    rev_unit = dcf_base.base_revenue / scale if pd.notna(dcf_base.base_revenue) else float("nan")
-    ebitda_unit = (ev_base.ebitda / scale) if ev_base is not None else float("nan")
-    return (
-        f"{base_query}\n\n"
-        f"[참고 종목 데이터]\n"
-        f"- 시장/업종: {profile.market} / {industry} ({sector})\n"
-        f"- 현재가: {fmt_price(profile.price)} / 시가총액: {fmt_market_cap(profile.market_cap)}\n"
-        f"- 최근 연간 매출: {rev_unit:,.1f}{unit} / 기준 EBITDA: {ebitda_unit:,.1f}{unit}\n"
-        f"보수·중립·낙관 3가지 시나리오별로 DCF, RIM, EV/EBITDA 멀티플 밸류에이션과 민감도 요약을 한국어 마크다운으로 정리해줘."
-    )
+def _build_primary_query(profile: ds.StockProfile) -> str:
+    """Build the primary Google/Gemini query without anchoring financials."""
+    return f"{profile.name} ({profile.code}) DCF / RIM / 멀티플(EV/EBITDA) 민감도 시나리오(보수·중립·낙관) 계산"
 
 
 def _build_secondary_table_prompt(
     profile: ds.StockProfile,
-    dcf_base: val.DCFInputs,
-    ev_base: val.EVEBITDAInputs | None,
     primary_context: str = "",
 ) -> str:
     """Build the secondary prompt requesting a filled Markdown table of assumptions."""
     sector = industry_label(profile.industry)
     industry = profile.industry.strip() if profile.industry else "미상"
-    scale = unit_scale()
-    unit = unit_label()
-    rev_unit = dcf_base.base_revenue / scale if pd.notna(dcf_base.base_revenue) else float("nan")
-    ebitda_unit = (ev_base.ebitda / scale) if ev_base is not None else float("nan")
     ctx_block = f"\n[1차 분석 내용]\n{primary_context[:4000]}\n\n" if primary_context.strip() else "\n"
 
     return (
-        f"위 {profile.name} ({profile.code}, 업종: {industry}/{sector}, 현재가: {fmt_price(profile.price)}, "
-        f"시가총액: {fmt_market_cap(profile.market_cap)}, 기준 매출: {rev_unit:,.1f}{unit}, "
-        f"기준 EBITDA: {ebitda_unit:,.1f}{unit}) 분석을 바탕으로, "
+        f"위 {profile.name} ({profile.code}, 시장: {profile.market}, 업종: {industry}/{sector}, "
+        f"현재가: {fmt_price(profile.price)}, 시가총액: {fmt_market_cap(profile.market_cap)}) 분석을 바탕으로, "
         f"업종 특성과 리스크를 반영한 **추천 가정값**(WACC, 영구성장률, 자기자본비용 Ke, 목표 ROE, "
         f"목표 EV/EBITDA 배수 등)으로 아래 마크다운 표의 빈칸을 채워줘. "
         f"범위가 아닌 단일 숫자로 채워주고, 표 외 설명은 최소화해줘."
@@ -547,6 +563,7 @@ def render_ai_scenario(bundle: ds.StockBundle) -> None:
     notice_key = f"ai_scenario_notice_{code}"
     primary_paste_key = f"ai_primary_paste_{code}"
     primary_saved_key = f"ai_primary_saved_{code}"
+    primary_meta_key = f"ai_primary_meta_{code}"
     secondary_paste_key = f"ai_secondary_paste_{code}"
 
     _sync_browser_api_key()
@@ -567,6 +584,11 @@ def render_ai_scenario(bundle: ds.StockBundle) -> None:
         )
         st.session_state["user_gemini_api_key"] = api_key_input.strip()
         model_choice = k_col2.selectbox("모델", _GEMINI_MODELS, index=0, key="gemini_model_select")
+        use_search = st.checkbox(
+            "🌐 구글 실시간 검색(Google Search) 반영 — 최신 시세·리포트 검색 후 분석",
+            value=True,
+            key="gemini_use_search",
+        )
         if k_col3.button("이 브라우저에 저장", width="stretch", key="save_gemini_key"):
             if api_key_input.strip():
                 st.session_state["_gemini_ls_pending"] = ("write", api_key_input.strip())
@@ -602,13 +624,18 @@ def render_ai_scenario(bundle: ds.StockBundle) -> None:
                 st.error("개인 Gemini API 키를 먼저 입력하거나 아래 수동 붙여넣기를 이용하세요.")
             else:
                 try:
-                    with st.spinner("1차 DCF·RIM·멀티플 분석을 생성하는 중..."):
-                        q1 = _build_primary_query(profile, dcf_base, ev_base)
-                        primary_resp = call_gemini_generate(api_key_input, q1, model=model_choice)
+                    with st.spinner("1차 DCF·RIM·멀티플(EV/EBITDA) 분석을 생성하는 중..."):
+                        q1 = _build_primary_query(profile)
+                        primary_resp, search_meta = call_gemini_generate_with_meta(
+                            api_key_input, q1, model=model_choice, use_search=use_search
+                        )
                         st.session_state[primary_saved_key] = primary_resp
+                        st.session_state[primary_meta_key] = search_meta
                     with st.spinner("2차 추천 가정값 표를 추출·적용하는 중..."):
-                        q2 = _build_secondary_table_prompt(profile, dcf_base, ev_base, primary_resp)
-                        table_resp = call_gemini_generate(api_key_input, q2, model=model_choice)
+                        q2 = _build_secondary_table_prompt(profile, primary_resp)
+                        table_resp, _ = call_gemini_generate_with_meta(
+                            api_key_input, q2, model=model_choice, use_search=False
+                        )
                         parsed_df, _, parse_warnings = parse_external_recommendation(
                             table_resp, default_frame
                         )
@@ -633,6 +660,15 @@ def render_ai_scenario(bundle: ds.StockBundle) -> None:
     saved_primary = st.session_state.get(primary_saved_key, "")
     if saved_primary:
         with st.expander("1차 검색/AI 분석 결과 (원문 디스플레이)", expanded=True):
+            meta = st.session_state.get(primary_meta_key) or {}
+            if meta.get("search_used"):
+                q_list = ", ".join(meta.get("queries") or [])
+                st.success(f"🌐 구글 실시간 검색 반영됨{f' (검색어: {q_list})' if q_list else ''}")
+                if meta.get("sources"):
+                    links = " · ".join(f"[{s['title']}]({s['uri']})" for s in meta["sources"])
+                    st.caption(f"참고 출처: {links}")
+            elif meta.get("fallback_reason"):
+                st.warning(f"구글 실시간 검색이 지원되지 않아 일반 모드로 실행됨: {meta['fallback_reason']}")
             st.markdown(saved_primary)
 
     # Manual fallback (collapsed by default)
@@ -643,7 +679,7 @@ def render_ai_scenario(bundle: ds.StockBundle) -> None:
         col_q, col_a = st.columns([1, 1], gap="medium")
         with col_q:
             st.markdown("**1차 검색어 / 질문**")
-            st.code(_build_primary_query(profile, dcf_base, ev_base), language="text")
+            st.code(_build_primary_query(profile), language="text")
         with col_a:
             st.markdown("**1차 결과 붙여넣기**")
             primary_raw = st.text_area(
@@ -665,7 +701,7 @@ def render_ai_scenario(bundle: ds.StockBundle) -> None:
         col_p2, col_i2 = st.columns([1, 1], gap="medium")
         with col_p2:
             st.markdown("**2차 표 요청 프롬프트**")
-            st.code(_build_secondary_table_prompt(profile, dcf_base, ev_base), language="markdown")
+            st.code(_build_secondary_table_prompt(profile), language="markdown")
         with col_i2:
             st.markdown("**채워진 가정값 표 붙여넣기**")
             raw_table_paste = st.text_area(
