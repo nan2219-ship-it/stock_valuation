@@ -32,6 +32,41 @@ def apply_metric_css() -> None:
         [data-testid="stMetricLabel"] {
             font-size: 0.82rem;
         }
+        [data-testid="stHorizontalBlock"]:has(.sv-metric-card, [data-testid="stMetric"]) {
+            align-items: stretch !important;
+        }
+        [data-testid="stHorizontalBlock"]:has(.sv-metric-card, [data-testid="stMetric"]) > [data-testid="stColumn"] {
+            display: flex !important;
+            flex-direction: column !important;
+            align-self: stretch !important;
+        }
+        [data-testid="stHorizontalBlock"]:has(.sv-metric-card, [data-testid="stMetric"]) > [data-testid="stColumn"] > div,
+        [data-testid="stHorizontalBlock"]:has(.sv-metric-card, [data-testid="stMetric"]) > [data-testid="stColumn"] [data-testid="stVerticalBlock"]:has(.sv-metric-card, [data-testid="stMetric"]),
+        [data-testid="stHorizontalBlock"] [data-testid="stLayoutWrapper"]:has(.sv-metric-card, [data-testid="stMetric"]),
+        [data-testid="stHorizontalBlock"] [data-testid="stElementContainer"]:has(.sv-metric-card, [data-testid="stMetric"]),
+        [data-testid="stHorizontalBlock"] [data-testid="stMarkdown"]:has(.sv-metric-card),
+        [data-testid="stHorizontalBlock"] [data-testid="stMarkdownContainer"]:has(.sv-metric-card) {
+            flex: 1 1 auto !important;
+            height: 100% !important;
+            display: flex !important;
+            flex-direction: column !important;
+        }
+        .sv-metric-card {
+            flex: 1 1 auto !important;
+            height: 100% !important;
+            display: flex !important;
+            flex-direction: column !important;
+            box-sizing: border-box !important;
+        }
+        .sv-metric-note {
+            margin-top: auto !important;
+            padding-top: 0.45rem !important;
+        }
+        [data-testid="stHorizontalBlock"] [data-testid="stMetric"] {
+            flex: 1 1 auto !important;
+            height: 100% !important;
+            box-sizing: border-box !important;
+        }
         </style>
         """,
         unsafe_allow_html=True,
@@ -198,12 +233,12 @@ def render_metric_card(
     width = "2px" if accent else "1px"
     st.markdown(
         f"""
-        <div style="border:{width} solid {border}; border-radius:0.65rem;
-                    padding:0.85rem 1rem; background:#ffffff; min-height:96px;">
+        <div class="sv-metric-card" style="border:{width} solid {border}; border-radius:0.65rem;
+                    padding:0.85rem 1rem 1.15rem 1rem; background:#ffffff; min-height:96px;">
           <div style="font-size:0.82rem; color:#6b7280;">{html.escape(label)}</div>
           <div style="font-size:1.75rem; font-weight:700; color:{color};
                       line-height:1.25; margin-top:0.2rem;">{html.escape(value)}</div>
-          <div style="font-size:0.72rem; color:#9ca3af; margin-top:0.25rem;">
+          <div class="sv-metric-note" style="font-size:0.72rem; color:#9ca3af; margin-top:0.25rem;">
             {html.escape(note)}
           </div>
         </div>

@@ -451,12 +451,10 @@ def render_dashboard(bundle: ds.StockBundle, loaders: Loaders) -> None:
     industry_per = getattr(bundle, "industry_per", float("nan"))
     industry_pbr = getattr(bundle, "industry_pbr", float("nan"))
     second_row = st.columns(3)
-    second_row[0].metric(
-        "동일 업종 PER", fmt_multiple(industry_per), border=True
-    )
-    second_row[1].metric(
-        "동일 업종 PBR", fmt_multiple(industry_pbr), border=True
-    )
+    with second_row[0]:
+        render_metric_card("동일 업종 PER", fmt_multiple(industry_per))
+    with second_row[1]:
+        render_metric_card("동일 업종 PBR", fmt_multiple(industry_pbr))
     if pd.notna(pegr) and pd.notna(pegr_growth) and pegr_basis:
         pegr_note = (
             f"기준 1.0 · 성장률 {pegr_growth * 100:.1f}% · {pegr_basis}"

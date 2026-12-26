@@ -114,19 +114,21 @@ def render_chart_analysis(bundle: ds.StockBundle, loaders: Loaders) -> None:
         fmt_price(last_close),
         fmt_pct(day_change, signed=True) if pd.notna(day_change) else None,
         border=True,
+        height="stretch",
     )
     with cards[1]:
         with st.container(key=f"ma_align_{profile.code}"):
-            st.metric("이동평균 배열", alignment, border=True)
+            st.metric("이동평균 배열", alignment, border=True, height="stretch")
     with cards[2]:
         with st.container(key=f"ma_cross_{profile.code}"):
-            st.metric("최근 크로스 (5·20)", cross_label, border=True)
+            st.metric("최근 크로스 (5·20)", cross_label, border=True, height="stretch")
     with cards[3]:
         with st.container(key=f"rsi_value_{profile.code}"):
             st.metric(
                 "RSI (14)",
                 f"{rsi_last:.1f}  \n{rsi_label}" if pd.notna(rsi_last) else "-",
                 border=True,
+                height="stretch",
             )
     with cards[4]:
         with st.container(key=f"band_value_{profile.code}"):
@@ -136,6 +138,7 @@ def render_chart_analysis(bundle: ds.StockBundle, loaders: Loaders) -> None:
                 if pd.notna(pct_b_last)
                 else "-",
                 border=True,
+                height="stretch",
             )
 
     cross_note = ""
