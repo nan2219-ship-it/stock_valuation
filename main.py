@@ -17,6 +17,7 @@ import streamlit as st
 import data_sources as ds
 from ui.components import Loaders, _render_footer, get_bundle, render_sidebar
 from ui.formatting import apply_metric_css
+from ui.pages.ai_scenario import render_ai_scenario
 from ui.pages.company_overview import render_company_overview
 from ui.pages.dashboard import render_dashboard
 from ui.pages.financials import render_financials
@@ -234,6 +235,7 @@ def main() -> None:
             - **종목 스크리닝**: PER/PBR/ROE/마진/부채비율/배당/PEG 필터
             - **세부 재무 정보**: 손익계산서, 재무상태표, 현금흐름표, 주요 재무비율
             - **밸류에이션**: DCF(FCFF), RIM, EV/EBITDA와 민감도 분석
+            - **AI 시나리오**: 구글/Gemini 추천 조건 붙여넣기 및 보수·중립·낙관·민감도 분석
             - **계산기준**: 모델별 계산식, 입력 항목 설명, 데이터 출처
             """
         )
@@ -265,6 +267,8 @@ def main() -> None:
         render_financials(bundle)
     elif page == "밸류에이션":
         render_valuation(bundle)
+    elif page == "AI 시나리오":
+        render_ai_scenario(bundle)
     _render_footer()
 
 

@@ -72,6 +72,7 @@ D:\PythonProject2
 │     ├─ financials.py
 │     ├─ valuation.py
 │     ├─ valuation_tabs/        # dcf · rim · ev_ebitda · scenario · summary · reports
+│     ├─ ai_scenario.py         # 구글/Gemini 추천 조건 붙여넣기 · 시나리오 · 민감도
 │     ├─ methodology.py
 │     └─ screener.py
 ├─ data/                      # krx_listing.csv · us_listing.csv (오프라인 폴백)
@@ -256,6 +257,7 @@ HTML 결과 문서 생성과 세션 캐시. **키 문자열은 고정**입니다
 | `company_overview.py` | ~220 | `render_company_overview(bundle, loaders)`, `_clean_company_summary`, `_recommendation_label`, `_open_company_overview` | `loaders.company_overview`, `loaders.company_consensus` |
 | `financials.py` | ~314 | `render_financials(bundle)`, `statement_table`, `ratio_table`, `format_ratio_table`, `naver_display`, `yoy`, `_format_period`, `INCOME_ROWS`, `BALANCE_ROWS`, `CASHFLOW_ROWS`, `NAVER_*` | 없음 |
 | `valuation.py` | ~111 | `render_valuation(bundle)`, `render_scenario_chart` (탭 렌더러는 `ui/pages/valuation_tabs/`로 분리) | 없음 |
+| `ai_scenario.py` | ~455 | `render_ai_scenario(bundle)`, `parse_external_recommendation` | 없음 |
 | `methodology.py` | ~1,333 | `render_methodology()` | 없음 |
 | `screener.py` | ~574 | `render_screener(loaders)`, `_screen_kr_row`, `_screen_us_basic`, `_screen_us_detail`, `_screen_us_row`, `_screen_latest_actual`, `_eps_cagr`, `_open_screener_selection`, `_reset_screen_filters` | `loaders.us_screening_basics`, `loaders.us_screening_details`, `loaders.screening_data` |
 

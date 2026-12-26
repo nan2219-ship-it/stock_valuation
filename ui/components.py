@@ -45,7 +45,7 @@ def render_sidebar(loaders: Loaders) -> tuple[str, str, str] | None:
     st.sidebar.title("📈 Stock Valuation")
     page = st.sidebar.radio(
         "페이지",
-        ["대시보드", "기술적 분석", "기업 개요", "종목 스크리닝", "세부 재무 정보", "밸류에이션", "계산기준"],
+        ["대시보드", "기술적 분석", "기업 개요", "종목 스크리닝", "세부 재무 정보", "밸류에이션", "AI 시나리오", "계산기준"],
         key="page",
     )
 
