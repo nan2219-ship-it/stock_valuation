@@ -206,6 +206,11 @@ def load_fx_rates() -> list[dict[str, float | str]]:
     return ds.fetch_fx_rates()
 
 
+@st.cache_data(ttl=3600, show_spinner=False)
+def load_market_multiples(region: str) -> list[dict[str, float | str]]:
+    return ds.fetch_market_valuation_multiples(region)
+
+
 # ---------------------------------------------------------------------------
 # Main routing
 # ---------------------------------------------------------------------------
@@ -222,6 +227,7 @@ def main() -> None:
         us_screening_basics=load_us_screening_basics,
         us_screening_details=load_us_screening_details,
         fx_rates=load_fx_rates,
+        market_multiples=load_market_multiples,
     )
     selection = render_sidebar(loaders)
     if selection is None:

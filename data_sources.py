@@ -646,6 +646,125 @@ def fetch_nominal_gdp(region: str) -> tuple[float, int]:
     return float("nan"), 0
 
 
+_KRX_INDEX_VAL_URL = "https://data.krx.co.kr/comm/bldAttendant/getJsonData.cmd"
+_US_INDEX_PROXIES = (
+    ("SPY", "S&P 500"),
+    ("QQQ", "NASDAQ 100"),
+    ("DIA", "Dow 30 (NYSE)"),
+    ("IWM", "Russell 2000"),
+)
+
+
+def _fetch_krx_index_multiples() -> list[dict[str, float | str]]:
+    """Fetch KOSPI and KOSDAQ market PER/PBR/dividend yield from KRX."""
+    headers = {
+        "User-Agent": HEADERS["User-Agent"],
+        "Referer": "https://data.krx.co.kr/contents/MDC/MDI/mdiLoader",
+    }
+    targets = (("02", "코스피", "KOSPI"), ("03", "코스닥", "KOSDAQ"))
+    results: list[dict[str, float | str]] = []
+    today = pd.Timestamp.today()
+
+    for mid_cls, target_name, label in targets:
+        for offset in range(0, 8):
+            dt = today - pd.Timedelta(days=offset)
+            trd_dd = dt.strftime("%Y%m%d")
+            try:
+                resp = requests.post(
+                    _KRX_INDEX_VAL_URL,
+                    data={
+                        "bld": "dbms/MDC/STAT/standard/MDCSTAT00701",
+                        "idxIndMidclssCd": mid_cls,
+                        "trdDd": trd_dd,
+                    },
+                    headers=headers,
+                    timeout=TIMEOUT,
+                )
+                resp.raise_for_status()
+                rows = resp.json().get("output") or []
+            except Exception:
+                continue
+            matched = next(
+                (r for r in rows if str(r.get("IDX_NM", "")).strip() == target_name),
+                None,
+            )
+            if matched is None:
+                continue
+            per = _to_float(str(matched.get("WT_PER", "")).replace(",", ""))
+            pbr = _to_float(str(matched.get("WT_STKPRC_NETASST_RTO", "")).replace(",", ""))
+            div_y = _to_float(str(matched.get("DIV_YD", "")).replace(",", ""))
+            if pd.isna(per) and pd.isna(pbr):
+                continue
+            results.append(
+                {
+                    "market": label,
+                    "per": per,
+                    "pbr": pbr,
+                    "div_yield": div_y,
+                    "as_of": dt.strftime("%Y-%m-%d"),
+                    "source": "KRX",
+                }
+            )
+            break
+    return results
+
+
+def _fetch_us_index_multiples() -> list[dict[str, float | str]]:
+    """Fetch S&P 500, NASDAQ 100, Dow 30, and Russell 2000 PER/PBR via Yahoo ETFs."""
+    results: list[dict[str, float | str]] = []
+    session = _yahoo_session()
+    for sym, label in _US_INDEX_PROXIES:
+        per = float("nan")
+        pbr = float("nan")
+        for attempt in range(2):
+            try:
+                crumb = _yahoo_crumb(force=attempt > 0)
+                url = (
+                    f"https://query1.finance.yahoo.com/v10/finance/quoteSummary/{sym}"
+                    f"?modules=summaryDetail,topHoldings&crumb={crumb}"
+                )
+                resp = session.get(url, timeout=TIMEOUT)
+                if resp.status_code == 401:
+                    global _YAHOO_CRUMB
+                    _YAHOO_CRUMB = None
+                    continue
+                resp.raise_for_status()
+                res_list = (resp.json().get("quoteSummary") or {}).get("result") or []
+                if not res_list:
+                    break
+                sd = res_list[0].get("summaryDetail") or {}
+                eh = (res_list[0].get("topHoldings") or {}).get("equityHoldings") or {}
+                per = _to_float((sd.get("trailingPE") or {}).get("raw"))
+                if pd.isna(per):
+                    e_p = _to_float((eh.get("priceToEarnings") or {}).get("raw"))
+                    if pd.notna(e_p) and e_p > 0:
+                        per = 1.0 / e_p
+                b_p = _to_float((eh.get("priceToBook") or {}).get("raw"))
+                if pd.notna(b_p) and b_p > 0:
+                    pbr = 1.0 / b_p
+                break
+            except Exception:
+                continue
+        if pd.notna(per) or pd.notna(pbr):
+            results.append(
+                {
+                    "market": label,
+                    "symbol": sym,
+                    "per": per,
+                    "pbr": pbr,
+                    "source": f"Yahoo ({sym})",
+                }
+            )
+    return results
+
+
+def fetch_market_valuation_multiples(region: str) -> list[dict[str, float | str]]:
+    """Fetch market-level PER and PBR split by major indices (KR: KOSPI/KOSDAQ, US: S&P500/NASDAQ/Dow/Russell)."""
+    if str(region).upper() == "US":
+        return _fetch_us_index_multiples()
+    return _fetch_krx_index_multiples()
+
+
 _FX_TARGETS = (
     ("FX_USDKRW", "달러 (USD)"),
     ("FX_EURKRW", "유로 (EUR)"),

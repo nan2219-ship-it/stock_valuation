@@ -28,6 +28,7 @@ class Loaders:
     us_screening_basics: Callable[..., Any]
     us_screening_details: Callable[..., Any]
     fx_rates: Callable[..., Any] | None = None
+    market_multiples: Callable[..., Any] | None = None
 
 
 def _clear_selection() -> None:
@@ -306,6 +307,42 @@ def render_buffett_indicator(loaders: Loaders, region: str) -> None:
         f"GDP: World Bank {gdp_year or '-'} 연간 명목 GDP(현지 통화). "
         "자세한 계산 기준은 '계산기준 > 버핏 지수'를 참고하세요."
     )
+
+    try:
+        multiples = (
+            loaders.market_multiples(region)
+            if loaders.market_multiples
+            else ds.fetch_market_valuation_multiples(region)
+        )
+    except Exception:
+        multiples = []
+
+    if multiples:
+        title_suffix = "KOSPI · KOSDAQ" if region == "KR" else "S&P 500 · NASDAQ 100 · Dow 30 · Russell 2000"
+        st.markdown(f"**시장별 PER · PBR ({title_suffix})**")
+        cards: list[tuple[str, str, str]] = []
+        for item in multiples:
+            market_name = str(item.get("market", ""))
+            per_v = item.get("per", float("nan"))
+            pbr_v = item.get("pbr", float("nan"))
+            per_str = f"{per_v:,.2f}배" if pd.notna(per_v) else "-"
+            pbr_str = f"{pbr_v:,.2f}배" if pd.notna(pbr_v) else "-"
+            if region == "KR":
+                div_v = item.get("div_yield", float("nan"))
+                div_str = f" · 배당 {div_v:,.2f}%" if pd.notna(div_v) else ""
+                note = f"KRX {item.get('as_of', '')}{div_str}".strip()
+            else:
+                note = str(item.get("source", "Yahoo"))
+            cards.append((f"{market_name} PER", per_str, note))
+            cards.append((f"{market_name} PBR", pbr_str, note))
+
+        for start in range(0, len(cards), 4):
+            row_cards = cards[start : start + 4]
+            m_cols = st.columns(4)
+            for col, (label, val_str, note) in zip(m_cols, row_cards):
+                with col:
+                    render_metric_card(label, val_str, note=note)
+        _report_cache()["buffett"]["market_multiples"] = multiples
 
     if history is not None and not history.empty:
         st.markdown("**장기 추이 (연간, World Bank)**")
